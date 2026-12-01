@@ -464,6 +464,30 @@ console.log('session switching and snapshot restoration')
   assert(subLabel && /\d/.test(subValue) && subValue.includes('?'), 'incomplete delegate details retain their known amount')
   assert(!text(loadedPartial).includes('dock.loading'), 'loading message clears after details arrive')
   partialDock.close()
+
+  // The projection can omit priced legacy calls and have fewer samples than
+  // the detail fold. The open panel must use one coherent accounting snapshot.
+  const coherentDock = hookHarness(components['conversation.composer.dock'])
+  const coherentProjection = { totalUsd: 40, calls: 1, turns: [], pending: true, settled: { turn: 1, step: 1 } }
+  const coherentProps = { sessionId: 'coherent-dock', t: (key) => key, useProjection: (key, select) =>
+    key === 'billTurns' ? select(coherentProjection) : key === 'billLive' ? { turn: 2, step: 2, usd: 7 } : null }
+  let coherent = coherentDock.render(coherentProps)
+  const coherentButton = findNode(coherent, (node) => node.type === 'button')
+  coherentButton.props.onClick()
+  coherentDock.render(coherentProps)
+  await settle('session-cost', 'coherent-dock', {
+    totalUsd: 55, calls: 2, priced: false, fx: { USD: 1, CNY: 1 },
+    byModel: [{ provider: 'p', model: 'legacy', usd: 55, calls: 2, priced: false }],
+    subagents: { sessions: 1, totalUsd: 5, calls: 1, priced: true, byModel: [{ provider: 'p', model: 'child', usd: 5, calls: 1, priced: true }] },
+  })
+  coherent = coherentDock.render(coherentProps)
+  const coherentHeadline = findNode(coherent, (node) => node.type === 'button')
+  assert(text(coherentHeadline).includes('60.00') && text(coherentHeadline).includes('?'), 'panel headline uses the same detail total as its model rows')
+  assert(!text(coherentHeadline).includes('67.00'), 'detail snapshot does not double-count a live attempt without a watermark')
+  assert(text(coherent).includes('55.00') && text(coherent).includes('5.00'), 'panel still shows both model amounts')
+  const switchedCoherent = coherentDock.render({ ...coherentProps, sessionId: 'coherent-other' })
+  assert(!text(switchedCoherent).includes('60.00'), 'switching sessions cannot reuse the previous detailed headline')
+  coherentDock.close()
   delete document.addEventListener
   delete document.removeEventListener
 
