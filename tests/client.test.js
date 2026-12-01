@@ -46,13 +46,13 @@ globalThis.window = {
   __ModuleLoader__: {
     load: (mod) => {
       exported = mod.factory(() => ({
-        createElement: () => null,
+        createElement: (...args) => react.createElement ? react.createElement(...args) : null,
         // Initialisers run and setters are recorded, so a component can be
         // called as a plain function below and its effects observed. Effects
         // go through `react.runEffect`, inert until a test wants them.
-        useState: (init) => [typeof init === 'function' ? init() : init, (v) => react.sets.push(v)],
-        useEffect: (fn) => react.runEffect(fn),
-        useLayoutEffect: (fn) => react.runEffect(fn),
+        useState: (init) => react.useState ? react.useState(init) : [typeof init === 'function' ? init() : init, (v) => react.sets.push(v)],
+        useEffect: (fn, deps) => react.runEffect(fn, deps),
+        useLayoutEffect: (fn, deps) => react.runEffect(fn, deps),
         useRef: (init) => ({ current: init }),
         useMemo: (fn) => fn(),
         useCallback: (fn) => fn,
@@ -341,6 +341,216 @@ console.log('a page opened in the background')
   cleanups.forEach((c) => c())
   react.runEffect = () => {}
   delete globalThis.document.hidden
+}
+console.log('session switching and snapshot restoration')
+{
+  // Retain hook state across renders and defer effects until after rendering,
+  // as React does when an existing seat receives a different session id.
+  function hookHarness(component) {
+    const states = []
+    const effects = []
+    let stateIndex = 0
+    let effectIndex = 0
+    let pending = []
+    return {
+      render(props) {
+        stateIndex = 0
+        effectIndex = 0
+        pending = []
+        react.useState = (init) => {
+          const i = stateIndex++
+          if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+          return [states[i], (value) => { states[i] = typeof value === 'function' ? value(states[i]) : value }]
+        }
+        react.runEffect = (fn, deps) => {
+          const i = effectIndex++
+          const old = effects[i]
+          if (!old || !deps || !old.deps || deps.length !== old.deps.length || deps.some((v, j) => v !== old.deps[j])) {
+            pending.push(() => {
+              if (old?.cleanup) old.cleanup()
+              effects[i] = { deps, cleanup: fn() }
+            })
+          }
+        }
+        const result = component(props)
+        pending.forEach((run) => run())
+        return result
+      },
+      close() { effects.forEach((e) => { if (typeof e?.cleanup === 'function') e.cleanup() }) },
+    }
+  }
+  const text = (node) => node == null ? '' : Array.isArray(node) ? node.map(text).join('') : typeof node === 'object'
+    ? (node.children || []).map(text).join('') : String(node)
+  const findNode = (node, predicate) => {
+    if (!node || typeof node !== 'object') return null
+    if (!Array.isArray(node) && predicate(node)) return node
+    for (const child of Array.isArray(node) ? node : node.children || []) {
+      const found = findNode(child, predicate)
+      if (found) return found
+    }
+    return null
+  }
+  react.createElement = (type, props, ...children) => ({ type, props, children: children.flat() })
+  const held = []
+  answer = (payload) => new Promise((resolve, reject) => held.push({ payload, resolve, reject }))
+  const settle = async (action, id, result) => {
+    const i = held.findIndex((entry) => entry.payload.action === action && entry.payload.sessionId === id)
+    if (i < 0) throw new Error('missing ' + action + ' for ' + id)
+    held.splice(i, 1)[0].resolve(result)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  applyWithChannel()
+  const hover = hookHarness(components['sidebar.session.row.hover'])
+  hover.render({ sessionId: 'old' })
+  await settle('session-cost', 'old', { totalUsd: 2, calls: 1, priced: true })
+  assert(hover.render({ sessionId: 'old' }) !== null, 'hover renders its settled session')
+  assert(hover.render({ sessionId: 'new' }) === null, 'hover does not show the previous session during a switch')
+  await settle('session-cost', 'new', { totalUsd: 3, calls: 1, priced: true })
+  assert(hover.render({ sessionId: 'new' }) !== null, 'hover renders the new session after it arrives')
+  hover.close()
+
+  const Dashboard = components['conversation.view']({}).children[0].type
+  const dashboard = hookHarness(Dashboard)
+  const reportProps = (id) => ({ scope: 'session', sessionId: id, t: (key) => key })
+  dashboard.render(reportProps('report-old'))
+  await settle('dashboard', 'report-old', { calls: 0 })
+  const emptyReport = dashboard.render(reportProps('report-old'))
+  assert(text(emptyReport).includes('state.empty'), 'report displays the completed empty answer')
+  findNode(emptyReport, (node) => node.props?.label === 'range.label').props.onSelect('7d')
+  const changingRange = text(dashboard.render(reportProps('report-old')))
+  assert(changingRange.includes('state.loading') && !changingRange.includes('state.empty'), 'range change shows loading instead of the previous empty answer')
+  const switchingReport = text(dashboard.render(reportProps('report-new')))
+  assert(switchingReport.includes('state.loading') && !switchingReport.includes('state.empty'), 'report shows loading, not the previous session empty state')
+  await settle('dashboard', 'report-new', { calls: 0, incomplete: true })
+  const incompleteEmpty = text(dashboard.render(reportProps('report-new')))
+  assert(incompleteEmpty.includes('state.incomplete') && !incompleteEmpty.includes('state.empty'), 'missing logs are reported instead of an empty answer')
+  dashboard.render(reportProps('report-partial'))
+  await settle('dashboard', 'report-partial', { calls: 1, totalUsd: 1, incomplete: true })
+  assert(text(dashboard.render(reportProps('report-partial'))).includes('state.incomplete'), 'partial totals carry a missing-log warning')
+  dashboard.close()
+  const failedReport = hookHarness(Dashboard)
+  failedReport.render(reportProps('report-error'))
+  const failedIndex = held.findIndex((entry) => entry.payload.action === 'dashboard' && entry.payload.sessionId === 'report-error')
+  held.splice(failedIndex, 1)[0].reject(new Error('temporary'))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  const errorReport = failedReport.render(reportProps('report-error'))
+  assert(text(errorReport).includes('state.loadFailed'), 'report displays its current range error')
+  findNode(errorReport, (node) => node.props?.label === 'range.label').props.onSelect('7d')
+  const changingError = text(failedReport.render(reportProps('report-error')))
+  assert(changingError.includes('state.loading') && !changingError.includes('state.loadFailed'), 'range change shows loading instead of the previous error')
+  failedReport.close()
+
+  document.addEventListener = () => {}
+  document.removeEventListener = () => {}
+  const partialDock = hookHarness(components['conversation.composer.dock'])
+  const partialProjection = { totalUsd: 129.08, calls: 3, turns: [], pending: true, inputTokens: 100, cacheReadTokens: 80, cacheWriteTokens: 0 }
+  const partialProps = { sessionId: 'partial-dock', t: (key) => key, useProjection: (key, select) => key === 'billTurns' ? select(partialProjection) : null }
+  partialDock.render(partialProps)
+  await settle('session-subagents', 'partial-dock', { usd: 0, priced: true, fx: { USD: 1, CNY: 1 } })
+  const closedPartial = partialDock.render(partialProps)
+  const partialButton = findNode(closedPartial, (node) => node.type === 'button')
+  assert(/\d/.test(text(partialButton)) && text(partialButton).includes('?'), 'pending headline keeps its known amount')
+  assert(partialButton.props['aria-label'].includes('cost.pending'), 'pending headline announces its status')
+  partialButton.props.onClick()
+  const loadingPartial = partialDock.render(partialProps)
+  assert(text(loadingPartial).includes('dock.loading'), 'open panel visibly explains that details are loading')
+  assert(text(loadingPartial).includes('dock.ownCalls') && text(loadingPartial).includes('dock.ownCache'), 'open panel shows available own-session details while loading')
+  await settle('session-cost', 'partial-dock', { totalUsd: 129.08, calls: 3, priced: false, subagents: { sessions: 2, totalUsd: 5, calls: 1, priced: false } })
+  const loadedPartial = partialDock.render(partialProps)
+  const subLabel = findNode(loadedPartial, (node) => node.type === 'dt' && text(node) === 'dock.subagents')
+  const detailList = findNode(loadedPartial, (node) => node.type === 'dl')
+  const detailRows = detailList ? detailList.children.flat(Infinity) : []
+  const subValue = text(detailRows[detailRows.indexOf(subLabel) + 1])
+  assert(subLabel && /\d/.test(subValue) && subValue.includes('?'), 'incomplete delegate details retain their known amount')
+  assert(!text(loadedPartial).includes('dock.loading'), 'loading message clears after details arrive')
+  partialDock.close()
+  delete document.addEventListener
+  delete document.removeEventListener
+
+  const dock = hookHarness(components['conversation.composer.dock'])
+  dock.render({ sessionId: 'cache-a' })
+  await settle('session-turns', 'cache-a', { turns: [], calls: 1, totalUsd: 1, pending: false })
+  assert(dock.render({ sessionId: 'cache-a' }) !== null, 'dock renders the session snapshot')
+  dock.render({ sessionId: 'cache-b' })
+  // Returning before B finishes restores A immediately, but requests it again.
+  const before = held.filter((entry) => entry.payload.action === 'session-turns' && entry.payload.sessionId === 'cache-a').length
+  const restored = dock.render({ sessionId: 'cache-a', t: (key) => key })
+  assert(restored !== null, 'returning to A paints its cached snapshot immediately')
+  assert(text(restored).includes('↻') && findNode(restored, (node) => node.type === 'button')?.props.title === 'state.cached', 'cached figure is marked and describes its update status')
+  assert(held.filter((entry) => entry.payload.action === 'session-turns' && entry.payload.sessionId === 'cache-a').length === before + 1, 'cached snapshot is refreshed in the background')
+  await settle('session-turns', 'cache-b', { turns: [], calls: 1, totalUsd: 99, pending: false })
+  assert(!text(dock.render({ sessionId: 'cache-a' })).includes('99'), 'late B response cannot replace A')
+  const pendingProjection = { totalUsd: 0, calls: 1, turns: [], pending: true }
+  const projected = dock.render({ sessionId: 'cache-a', useProjection: (key, select) => key === 'billTurns' ? select(pendingProjection) : null })
+  assert(text(projected).includes('?'), 'a fresh pending projection takes precedence over a cached settled figure')
+  await settle('session-turns', 'cache-a', { turns: [], calls: 1, totalUsd: 1, pending: false })
+  dock.close()
+  const realNow = Date.now
+  try {
+    const later = realNow() + 300001
+    Date.now = () => later
+    const expired = hookHarness(components['conversation.composer.dock'])
+    assert(expired.render({ sessionId: 'cache-a' }) === null, 'an expired snapshot is not restored')
+    expired.close()
+  } finally { Date.now = realNow }
+
+  // An active restored feed must expire even when its refresh fails.
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  let expiryCallback = null
+  let fakeTime = realNow()
+  let expiring
+  try {
+    Date.now = () => fakeTime
+    globalThis.setTimeout = (fn, delay, ...args) => {
+      if (delay > 299000) { expiryCallback = fn; return 'expiry-test' }
+      return realSetTimeout(fn, delay, ...args)
+    }
+    globalThis.clearTimeout = (id) => { if (id !== 'expiry-test') realClearTimeout(id) }
+    expiring = hookHarness(components['conversation.composer.dock'])
+    expiring.render({ sessionId: 'expiry-live' })
+    await settle('session-turns', 'expiry-live', { turns: [], calls: 1, totalUsd: 1, pending: false })
+    expiring.render({ sessionId: 'other-live' })
+    assert(expiring.render({ sessionId: 'expiry-live' }) !== null, 'active feed restores the cached answer')
+    await settle('session-turns', 'expiry-live', { error: 'unavailable' })
+    fakeTime += 300001
+    assert(typeof expiryCallback === 'function', 'active snapshot has an expiry timer')
+    expiryCallback()
+    assert(expiring.render({ sessionId: 'expiry-live' }) === null, 'active snapshot expires after failed refresh')
+  } finally {
+    if (expiring) expiring.close()
+    Date.now = realNow
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  }
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  let interval
+  let sidebar
+  let retryHover
+  try {
+    globalThis.setInterval = (fn) => { interval = fn; return 'interval-test' }
+    globalThis.clearInterval = (id) => { if (id !== 'interval-test') realClearInterval(id) }
+    sidebar = hookHarness(components['sidebar.footer.action'])
+    sidebar.render({})
+    await settle('periods', undefined, { rev: 'unchanged', periods: { day: 1 } })
+    retryHover = hookHarness(components['sidebar.session.row.hover'])
+    retryHover.render({ sessionId: 'retry' })
+    await settle('session-cost', 'retry', { calls: 0, incomplete: true })
+    interval()
+    assert(held.some((entry) => entry.payload.action === 'session-cost' && entry.payload.sessionId === 'retry'), 'incomplete data retries even with an unchanged spend revision')
+    await settle('session-cost', 'retry', { error: 'temporary' })
+    interval()
+    assert(held.some((entry) => entry.payload.action === 'session-cost' && entry.payload.sessionId === 'retry'), 'API errors retry even with an unchanged spend revision')
+  } finally {
+    if (retryHover) retryHover.close()
+    if (sidebar) sidebar.close()
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  }
+  delete react.useState
+  delete react.createElement
+  react.runEffect = () => {}
 }
 delete globalThis.fetch
 
