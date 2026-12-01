@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+const realTimeout = globalThis.setTimeout
+globalThis.setTimeout = (fn, ms, ...args) => realTimeout(fn, ms === 30_000 || ms === 60_000 ? 10 : ms, ...args)
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bill-route-billing-'))
 const HOME = path.join(ROOT, 'home')
 process.env.DSH_HOME = HOME
