@@ -9,7 +9,7 @@
  * Run: node tests/projection.test.js
  */
 import plugin, { Config } from '../lib/index.js'
-import { billLiveProjection as live, billTurnsProjection as unit } from '../lib/projection.js'
+import { billLiveProjection as live, billTurnsProjection as unit, createProjections } from '../lib/projection.js'
 import { mergeOverrides } from '../lib/pricing.js'
 
 let failed = 0
@@ -134,6 +134,55 @@ const unknown = fold([
 const unknownView = unit.view(unknown)
 assert(unknownView.turns[0].usd === null, 'the row is null, not 0')
 assert(unknownView.priced === false, 'the whole value is flagged unpriced')
+
+console.log('group calls reconcile by response ID without double counting')
+let ledgerEpoch = 0
+const ledger = new Map()
+const matched = []
+const custom = createProjections(
+  (record) => ({ usd: record.model === 'group/auto' ? 99 : record.inputTokens / 1000, peak: false, displayName: record.model }),
+  (query) => { matched.push(query); return ledger.get(query.clientResponseId) ?? null },
+  () => ledgerEpoch,
+).billTurnsProjection
+const groupHeader = event('request/header', { header: { config: { provider: 'magpie', model: 'group/auto' } } })
+const groupChunk = event('assistant/chunk', { turn: 0, step: 0, chunk: { type: 'usage', usage: usage(100, 1) } })
+const groupMessage = event('assistant/message', { turn: 0, step: 0, message: { source: {
+  provider: 'magpie', model: 'group/auto', replayState: { response: { kind: 'pi-ai', version: 2, responseId: 'resp-1' } },
+} }, usage: usage(100, 1) })
+const secondMessage = event('assistant/message', { turn: 0, step: 1, message: { source: {
+  provider: 'other', model: 'known',
+} }, usage: usage(200, 1) })
+const groupState = [groupHeader, groupChunk, groupMessage, secondMessage].reduce(custom.apply, custom.init({ id: 'sess-1' }))
+let groupView = custom.view(groupState)
+assert(groupView.calls === 2 && groupView.turns[0].calls === 2, 'chunk and message are one attempt')
+assert(groupView.turns[0].usd === null && groupView.pending && groupView.totalUsd === 0.2,
+  'unmatched group has no fabricated price; known calls remain in partial total')
+assert(matched[0].clientResponseId === 'resp-1' && matched[0].sessionId === 'sess-1' && matched[0].requestedModel === 'group/auto',
+  'resolver receives exact response, session and requested route')
+ledger.set('resp-1', { usd: 0.3, model: 'vendor/actual' })
+ledgerEpoch++
+groupView = custom.view(groupState)
+assert(groupView.turns[0].usd === 0.5 && groupView.totalUsd === 0.5 && groupView.priced, 'ledger replaces only the matched call and refreshes the cached row')
+assert(groupView.turns[0].attempts[0].requestedModel === 'group/auto' && groupView.turns[0].attempts[0].actualModel === 'vendor/actual',
+  'wire exposes requested and actual identities')
+const idless = [groupHeader, event('assistant/message', { turn: 1, step: 0, message: {}, usage: usage(50, 1) })]
+  .reduce(custom.apply, custom.init({ id: 'idless' }))
+assert(custom.view(idless).turns[0].usd === null, 'a historical group call without response ID stays pending')
+const liveGroup = createProjections((record) => ({ usd: record.model === 'group/auto' ? 99 : 1 }), () => null).billLiveProjection
+const liveGroupState = [groupHeader, event('step/start', { turn: 0, step: 0 }), ...stream(0, 0, ['x'.repeat(64)])]
+  .reduce(liveGroup.apply, liveGroup.init())
+assert(liveGroup.view(liveGroupState).usd === null, 'a running group call has no invented output price')
+const noLedger = createProjections(() => ({ usd: 7, displayName: 'other group' })).billTurnsProjection
+const noLedgerState = [groupHeader, groupMessage].reduce(noLedger.apply, noLedger.init())
+assert(noLedger.view(noLedgerState).totalUsd === 7, 'a group route falls back to the catalog when reconciliation is disabled')
+const metadataOnly = custom.apply(custom.apply(custom.apply(custom.init({ id: 'sess-2' }), groupHeader), groupChunk),
+  { ...groupMessage, data: { ...groupMessage.data, usage: undefined } })
+assert(metadataOnly.turns[0].calls === 1 && metadataOnly.turns[0].attempts[0].clientResponseId === 'resp-1',
+  'a final message without usage still supplies the identity')
+const inheritedState = [groupHeader, groupChunk, groupMessage, secondMessage].reduce(custom.apply,
+  custom.init({ id: 'fork' }, groupMessage.seq + 1))
+assert(inheritedState.totals.calls === 1 && inheritedState.turns[0].attempts[0].model === 'known',
+  'a fork excludes inherited billing but retains inherited route headers')
 
 console.log('the open step is estimated from what has actually streamed')
 // 100 characters of output, published at the 64-character quantum and priced

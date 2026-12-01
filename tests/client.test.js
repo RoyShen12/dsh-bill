@@ -217,6 +217,32 @@ sets = await renderDock()
 assert(/Failed to fetch/.test(answered(sets)?.error ?? ''), 'a host that is down surfaces as an error')
 httpUp = true
 
+console.log('session turns share a visible-session feed')
+{
+  const held = []
+  const turnCalls = () => payloads.filter((p) => p.action === 'session-turns')
+  answer = (payload) => payload.action === 'session-turns'
+    ? new Promise((resolve) => held.push(resolve)) : Promise.resolve({})
+  calls.length = 0
+  payloads.length = 0
+  applyWithChannel()
+  const cleanups = []
+  react.runEffect = (fn) => { const c = fn(); if (typeof c === 'function') cleanups.push(c) }
+  react.sets = []
+  components['conversation.composer.dock']({ sessionId: 'shared' })
+  components['conversation.chat.turnTail']({ sessionId: 'shared', turn: { turn: 1, status: 'closed' } })
+  components['conversation.chat.turnTail']({ sessionId: 'shared', turn: { turn: 2, status: 'closed' } })
+  await new Promise((r) => setTimeout(r, 0))
+  assert(turnCalls().length === 1 && turnCalls()[0].sessionId === 'shared', 'dock and multiple turn tails share one session request')
+  held.shift()({ turns: [{ turn: 1, usd: 1 }], calls: 1, totalUsd: 1, pending: false })
+  await new Promise((r) => setTimeout(r, 0))
+  assert(react.sets.filter((v) => v?.sessionId === 'shared' && v.answer?.totalUsd === 1).length === 3,
+    'the settled snapshot reaches all three subscribers')
+  cleanups.forEach((c) => c())
+  react.runEffect = () => {}
+  assert(turnCalls().length === 1, 'last unsubscribe stops the shared loop')
+}
+
 console.log('session hover card')
 // The hover card mounts one entry per open card, so it must ask for that one
 // session's fold — not the overview, which also totals every session.
@@ -476,7 +502,8 @@ console.log('dock panel models')
 const mergeSrc = /\n    function mergeModels\(own, delegated\) \{[\s\S]*?\n    \}\n/.exec(source)
 assert(mergeSrc !== null, 'the dock panel merges its model tables in one helper')
 if (mergeSrc) {
-  const mergeModels = new Function(mergeSrc[0] + '\nreturn mergeModels')()
+  const keySrc = /\n    function modelKey\(row\) \{[\s\S]*?\n    \}\n/.exec(source)
+  const mergeModels = new Function(keySrc[0] + mergeSrc[0] + '\nreturn mergeModels')()
   const merged = mergeModels(
     [{ provider: 'p', model: 'm-main', displayName: 'Main', usd: 1, calls: 2, peakUsd: 0, offPeakUsd: 1 }],
     [

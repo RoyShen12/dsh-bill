@@ -2,5 +2,5 @@
 # last confirmed-consistent state. Both languages carry equal authority; after
 # editing either side, bring the other along and re-record with:
 #   npm run docs:pair -- --write
-README.md: 5afcacd350277e67669e02b4461b0931a846a46e
-README.zh.md: 8f9583718dcdc25c093ee809efe84eb61f7cc147
+README.md: 03687bbe706355b1a7d837ab03f2d798dec02014
+README.zh.md: d3a38a0eb8aa5b7815731d97878e00fda0f479bd
