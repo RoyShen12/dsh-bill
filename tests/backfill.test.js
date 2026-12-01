@@ -282,7 +282,12 @@ console.log('legacy archive is not replayed after reload')
   fs.writeFileSync(rollupFile, JSON.stringify(archived))
   fs.writeFileSync(ringFile, JSON.stringify(active) + '\n')
   fs.utimesSync(ringFile, 1, 1)
-  const sq = fakeSessionQuery([{ id: 'sess-already-archived', events: USAGE_EVENTS }])
+  const sq = fakeSessionQuery([
+    { id: 'sess-already-archived', events: USAGE_EVENTS },
+    { id: 'sess-active', events: [...USAGE_EVENTS, {
+      ...USAGE_EVENTS[1], time: 2100, data: { ...USAGE_EVENTS[1].data, step: 2 },
+    }] },
+  ])
   const ask = boot({ dshHome, maxRecords: 1 }, sq)
   // The startup rewrite means the new instance has loaded the existing store.
   await waitFor(() => fs.statSync(ringFile).mtimeMs > 1000)
@@ -294,7 +299,9 @@ console.log('legacy archive is not replayed after reload')
   const sessionId = 'sess-already-archived'
   const popup = await ask({ action: 'session-cost', sessionId })
   const report = await ask({ action: 'dashboard', sessionId, rangeDays: 0 })
+  const mixed = await ask({ action: 'session-cost', sessionId: 'sess-active' })
   const account = await ask({ action: 'dashboard', rangeDays: 0 })
+  assert(mixed.calls === 2 && mixed.byModel.some((row) => row.model === 'm-src'), 'a partially archived session recovers the earlier model without counting the retained call twice')
   assert(popup.calls === 1 && popup.cacheReadTokens === 2 && popup.byModel[0]?.model === 'm-src', 'the popup recovers tokens and models from the archived session log')
   assert(report.calls === 1 && report.byModel[0]?.model === 'm-src', 'the session report uses the same recovered details')
   assert(account.calls === 2 && account.totalUsd === 0.75, 'reading archived session details does not add them a second time to account totals')
