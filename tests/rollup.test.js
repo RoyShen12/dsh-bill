@@ -117,6 +117,9 @@ assert(model && model.calls === 30, 'per-model row carries all 30 calls (got ' +
 assert(near((thirty.byPurpose || []).reduce((s, r) => s + r.usd, 0), thirty.totalUsd), 'by-purpose sums to the total')
 assert(near((thirty.timelineDays || []).reduce((s, d) => s + d.usd, 0), thirty.totalUsd), 'the daily timeline sums to the total')
 assert(thirty.archived && thirty.archived.calls === 20, 'archived count is reported (got ' + (thirty.archived && thirty.archived.calls) + ')')
+const scopedAfterEviction = await ask({ action: 'dashboard', rangeDays: 0, sessionId: 's1' })
+assert(near(scopedAfterEviction.attribution.attributedUsd, scopedAfterEviction.totalUsd), 'session attribution excludes unrelated account rollup')
+assert(near((scopedAfterEviction.timelineDays || []).reduce((s, d) => s + d.usd, 0), scopedAfterEviction.totalUsd), 'session timeline excludes account rollup')
 
 console.log('what was written to disk')
 const rollupPath = path.join(HOME, 'dsh-bill', 'rollup.json')
