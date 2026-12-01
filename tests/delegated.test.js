@@ -76,7 +76,7 @@ function fakeSessionQuery(sessions) {
   }
 }
 
-function boot(sessionQuery) {
+function boot(sessionQuery, config = {}) {
   const routes = []
   const services = {
     sessionQuery,
@@ -89,7 +89,7 @@ function boot(sessionQuery) {
     on: () => {},
     inject: (names, apply) => { if (names.every((n) => services[n])) apply(ctx) },
   }
-  plugin.apply(ctx, {})
+  plugin.apply(ctx, config)
   return routes
 }
 
@@ -159,6 +159,154 @@ console.log('a host without session-query')
   assert(own.subagents && own.subagents.sessions === 0, 'no session-query means no delegated sessions')
   const headline = await ask(api.handler, { action: 'session-subagents', sessionId: 'session-p' })
   assert(headline.sessions === 0 && headline.usd === 0, 'the dock action answers zero')
+}
+
+console.log('shared recovery and resumed sessions')
+{
+  const home = path.join(HOME, 'recovery')
+  fs.mkdirSync(path.join(home, 'dsh-bill'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'dsh-bill', 'rollup.json'), JSON.stringify({ calls: 1 }))
+  const ids = Array.from({ length: 20 }, (_, i) => `child-${i}`)
+  const live = new Set()
+  const reads = new Map()
+  let listings = 0
+  let failListing = false
+  let active = 0
+  let maxActive = 0
+  const query = {
+    async listSessions() {
+      listings++
+      await sleep(15)
+      if (failListing) throw new Error('listing failure')
+      return [{ header: { id: 'root' }, live: false }, ...ids.map((id) => ({ header: { id, parentSession: 'root' }, live: live.has(id) }))]
+    },
+    async observeSession(id, { signal }) {
+      reads.set(id, (reads.get(id) ?? 0) + 1)
+      active++
+      maxActive = Math.max(maxActive, active)
+      try {
+        await sleep(15)
+        signal.throwIfAborted()
+        const events = usage(1000, 'test-model')
+        if (live.has(id)) events.push(...usage(2000, 'test-model').map((event) => ({ ...event, data: { ...event.data, turn: 1 } })))
+        return { source: live.has(id) ? 'live' : 'prepared', events, [Symbol.dispose]() {} }
+      } finally { active-- }
+    },
+  }
+  const api = boot(query, { dshHome: home, magpieUrl: false }).find((r) => r.path === '/dsh-bill/api')
+  const [first, second] = await Promise.all([
+    ask(api.handler, { action: 'session-subagents', sessionId: 'root' }),
+    ask(api.handler, { action: 'session-subagents', sessionId: 'root' }),
+  ])
+  assert(first.calls === 20 && second.calls === 20, 'concurrent reports recover the same calls')
+  assert(listings === 1, `lineage refresh is single-flight (got ${listings})`)
+  assert([...reads.values()].every((count) => count === 1), 'concurrent reports share reads by session')
+  assert(maxActive <= 8, `all reports share the eight-read limit (got ${maxActive})`)
+
+  const now = Date.now
+  try {
+    Date.now = () => now() + 31_000
+    const cached = await ask(api.handler, { action: 'session-subagents', sessionId: 'root' })
+    assert(cached.calls === 20 && reads.get('child-0') === 1, 'prepared samples survive the old 30-second TTL')
+    live.add('child-0')
+    Date.now = () => now() + 34_000
+    const resumed = await ask(api.handler, { action: 'session-subagents', sessionId: 'root' })
+    assert(resumed.calls === 21 && reads.get('child-0') === 2, 'a resumed session invalidates prepared samples')
+    failListing = true
+    Date.now = () => now() + 37_000
+    const stale = await ask(api.handler, { action: 'session-subagents', sessionId: 'root' })
+    assert(stale.calls === 21 && stale.incomplete && !stale.priced, 'a failed lineage listing keeps the stale tree but marks it incomplete')
+    const staleCost = await ask(api.handler, { action: 'session-cost', sessionId: 'root' })
+    assert(staleCost.subagents.incomplete && !staleCost.subagents.priced, 'session-cost propagates an incomplete tree')
+    const staleDashboard = await ask(api.handler, { action: 'dashboard', sessionId: 'root', rangeDays: 0 })
+    assert(staleDashboard.incomplete && !staleDashboard.priced, 'session dashboard propagates an incomplete tree')
+  } finally { Date.now = now }
+}
+
+console.log('archived history without observation')
+{
+  const home = path.join(HOME, 'missing-observer')
+  fs.mkdirSync(path.join(home, 'dsh-bill'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'dsh-bill', 'rollup.json'), JSON.stringify({ calls: 1 }))
+  const query = { async listSessions() { return [{ header: { id: 'root' } }] } }
+  const api = boot(query, { dshHome: home, magpieUrl: false }).find((r) => r.path === '/dsh-bill/api')
+  const answer = await ask(api.handler, { action: 'session-cost', sessionId: 'root' })
+  assert(answer.incomplete === true && answer.priced === false, 'archived history without observeSession is incomplete')
+}
+
+console.log('unavailable lineage listing')
+{
+  const query = { listSessions: () => new Promise(() => {}) }
+  const api = boot(query, { dshHome: path.join(HOME, 'lineage-timeout'), magpieUrl: false }).find((r) => r.path === '/dsh-bill/api')
+  const start = Date.now()
+  const keepAlive = setTimeout(() => {}, 8000)
+  const answer = await ask(api.handler, { action: 'session-subagents', sessionId: 'root' })
+  clearTimeout(keepAlive)
+  const elapsed = Date.now() - start
+  assert(answer.incomplete && !answer.priced, 'a timed-out initial tree is incomplete')
+  assert(elapsed >= 4500 && elapsed < 7500, `lineage timeout bounds the wait (got ${elapsed} ms)`)
+}
+
+console.log('cross-report limit and abandoned reads')
+{
+  const home = path.join(HOME, 'cancellation')
+  fs.mkdirSync(path.join(home, 'dsh-bill'), { recursive: true })
+  fs.writeFileSync(path.join(home, 'dsh-bill', 'rollup.json'), JSON.stringify({ calls: 1 }))
+  const ids = Array.from({ length: 32 }, (_, i) => `leaf-${i}`)
+  const reads = new Map()
+  const readOrder = []
+  let active = 0
+  let maxActive = 0
+  let failOnce = true
+  const query = {
+    async listSessions() {
+      return ids.map((id, i) => ({ header: { id, parentSession: i < 16 ? 'left' : 'right' } }))
+    },
+    async observeSession(id, { signal }) {
+      reads.set(id, (reads.get(id) ?? 0) + 1)
+      readOrder.push(id)
+      active++
+      maxActive = Math.max(maxActive, active)
+      try {
+        await sleep(80)
+        signal.throwIfAborted()
+        if (id === 'leaf-0' && failOnce) { failOnce = false; throw new Error('temporary') }
+        return { source: 'prepared', events: usage(1000, 'test-model'), [Symbol.dispose]() {} }
+      } finally { active-- }
+    },
+  }
+  const api = boot(query, { dshHome: home, magpieUrl: false }).find((r) => r.path === '/dsh-bill/api')
+  const leftRequest = ask(api.handler, { action: 'session-subagents', sessionId: 'left' })
+  const rightRequest = ask(api.handler, { action: 'session-subagents', sessionId: 'right' })
+  await waitFor(() => active === 8)
+  const turnsRequest = ask(api.handler, { action: 'session-turns', sessionId: 'foreground' })
+  const [left, right] = await Promise.all([leftRequest, rightRequest])
+  await turnsRequest
+  assert(readOrder.indexOf('foreground') < 16, 'session turns jump ahead of queued background recovery')
+  assert(left.calls === 15 && right.calls === 16, 'a failed read does not stop sibling sessions')
+  assert(left.incomplete === true && left.priced === false, 'a failed read marks the delegated total incomplete')
+  assert(maxActive <= 8, `independent trees share the eight-read limit (got ${maxActive})`)
+  const retry = await ask(api.handler, { action: 'session-subagents', sessionId: 'left' })
+  assert(retry.calls === 16 && reads.get('leaf-0') === 2, 'a failed read is retried rather than cached')
+
+  let close
+  const req = { on: (e, fn) => { if (e === 'data') fn(JSON.stringify({ action: 'session-cost', sessionId: 'new-leaf' })); if (e === 'end') fn() } }
+  const abandoned = api.handler(req, { writableEnded: false, on(e, fn) { if (e === 'close') close = fn }, writeHead() {}, end() {} })
+  const survivor = ask(api.handler, { action: 'session-cost', sessionId: 'new-leaf' })
+  await waitFor(() => reads.has('new-leaf'))
+  close()
+  const survivingResult = await survivor
+  await abandoned
+  assert(survivingResult.calls === 1 && reads.get('new-leaf') === 1, 'one disconnected waiter leaves the shared read alive')
+
+  let closeSolo
+  const soloReq = { on: (e, fn) => { if (e === 'data') fn(JSON.stringify({ action: 'session-cost', sessionId: 'solo-leaf' })); if (e === 'end') fn() } }
+  const solo = api.handler(soloReq, { writableEnded: false, on(e, fn) { if (e === 'close') closeSolo = fn }, writeHead() {}, end() {} })
+  await waitFor(() => reads.has('solo-leaf'))
+  closeSolo()
+  await solo
+  const retriedSolo = await ask(api.handler, { action: 'session-cost', sessionId: 'solo-leaf' })
+  assert(retriedSolo.calls === 1 && reads.get('solo-leaf') === 2, `an abandoned read is canceled and the next request retries (calls=${retriedSolo.calls}, reads=${reads.get('solo-leaf')})`)
 }
 
 if (failed) {
