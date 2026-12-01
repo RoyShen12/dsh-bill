@@ -81,8 +81,8 @@ async function waitFor(check, description, ms = 10000) {
   } while (Date.now() < until)
   throw new Error(`timed out waiting for ${description}`)
 }
-async function ask(sessionId) {
-  const body = JSON.stringify({ action: 'session-cost', sessionId })
+async function ask(sessionId, action = 'session-cost') {
+  const body = JSON.stringify({ action, sessionId })
   const req = { on(event, fn) { if (event === 'data') fn(body); if (event === 'end') fn() } }
   let out
   await instance.api(req, { writeHead() {}, end(text) { out = JSON.parse(text) } })
@@ -105,12 +105,25 @@ try {
   assert.equal(typeof instance.stream, 'function', 'the host registers the stream wrapper')
   assert.equal(typeof instance.api, 'function', 'the host registers the billing API')
   assert.equal(cursors.length, 0, 'boot does not request the feed before a group call')
+  const idle = await ask(undefined, 'ledger-status')
+  assert.equal(idle.state, 'idle')
+  assert.equal(idle.pages, 0)
+  assert.equal(idle.lastSuccess, null)
+  assert.equal(idle.lastDurationMs, null)
+  assert.equal(idle.lastError, null)
+  assert.equal(cursors.length, 0, 'observing status does not start synchronization')
   await Promise.all([
     streamCall('matched', 'resp-match'),
     streamCall('missing', 'resp-missing'),
     streamCall('ambiguous', 'resp-duplicate'),
   ])
   await waitFor(() => cursors.includes('history-page-2'), 'the staged historical page')
+  const rebuilding = await ask(undefined, 'ledger-status')
+  assert.equal(rebuilding.state, 'rebuilding')
+  assert.equal(rebuilding.pages, 1, 'only completed pages are counted')
+  assert.ok(Number.isFinite(rebuilding.lastSuccess) && rebuilding.lastSuccess > 0)
+  assert.ok(Number.isFinite(rebuilding.lastDurationMs) && rebuilding.lastDurationMs >= 0)
+  assert.equal(rebuilding.lastError, null)
   const partial = await ask('matched')
   assert.equal(partial.calls, 1)
   assert.equal(partial.priced, false, 'a match on a partial historical scan stays pending')
@@ -120,6 +133,12 @@ try {
     const bill = await ask('matched')
     return bill.byModel?.find((item) => item.model === MODEL && item.actualModel === 'gpt-6.2-sol' && item.usd === 2) && bill
   }, 'the exact response to acquire the routed cost')
+  const ready = await ask(undefined, 'ledger-status')
+  assert.ok(['ready', 'syncing'].includes(ready.state), 'completed history reports ready or an active incremental sync')
+  assert.ok(ready.pages >= 2)
+  assert.ok(Number.isFinite(ready.lastSuccess) && ready.lastSuccess >= rebuilding.lastSuccess)
+  assert.ok(Number.isFinite(ready.lastDurationMs) && ready.lastDurationMs >= 0)
+  assert.equal(ready.lastError, null)
   assert.equal(matched.calls, 1)
   assert.equal(matched.totalUsd, 2)
   assert.equal(matched.priced, true)
@@ -165,17 +184,22 @@ try {
         return { events: [...logEvents], inheritedEventCount: 0, [Symbol.dispose]() {} }
       },
     }
-    function bootEviction(hostHome = home) {
+    function bootEviction(hostHome = home, failFeed = false) {
       const api = {}
       const cleanup = []
       let release
       const gate = new Promise((resolve) => { release = resolve })
       let requested = false
-      globalThis.fetch = async (input) => {
+      let requests = 0
+      let inFlightSignal
+      globalThis.fetch = async (input, init) => {
         const url = new URL(String(input))
         if (url.pathname === FEED) {
           requested = true
+          requests++
+          if (failFeed) throw new Error('private credential must not appear in status')
           if (url.searchParams.get('cursor') === 'start') {
+            inFlightSignal = init?.signal
             await gate
             return json({ rows: [evicted, retained], deleted: [], next_cursor: 'eviction-end', has_more: false })
           }
@@ -200,7 +224,8 @@ try {
       globalThis.setInterval = () => ({ unref() {} })
       try { plugin.apply(context, { magpieUrl: 'http://mock/v1/models', dshHome: hostHome, maxRecords: 1 }) }
       finally { globalThis.setInterval = interval }
-      return { ...api, release, requested: () => requested, dispose() { for (const f of cleanup.reverse()) f() } }
+      return { ...api, release, requested: () => requested, requestCount: () => requests, signal: () => inFlightSignal,
+        dispose() { for (const f of cleanup.reverse()) f() } }
     }
     async function query(host, body) {
       const text = JSON.stringify(body)
@@ -240,8 +265,21 @@ try {
       assert.equal(global.priced, false)
       assert.equal(scoped.calls, 2, 'log prefix and retained suffix count once in session')
       assert.equal(scoped.priced, false)
+      const blockedStatus = await query(host, { action: 'ledger-status' })
+      assert.equal(blockedStatus.state, 'rebuilding')
+      assert.equal(blockedStatus.pages, 0)
+      assert.equal(blockedStatus.lastSuccess, null)
+      assert.ok(host.signal() && !host.signal().aborted, 'in-flight feed has a live cancellation signal')
+      const previousRequests = host.requestCount()
       host.dispose()
+      assert.equal(host.signal().aborted, true, 'disposing aborts the blocked history request')
+      // This mock intentionally ignores abort while awaiting gate; releasing it
+      // checks that a late response is discarded and cannot schedule work.
       host.release()
+      await delay(50)
+      assert.equal(host.requestCount(), previousRequests, 'late completion does not request another page')
+      assert.equal(fs.existsSync(path.join(home, 'dsh-bill', 'magpie-ledger.json')), false,
+        'late completion does not persist a checkpoint')
       host = bootEviction()
       await waitFor(host.requested, 'restarted feed read')
       global = await query(host, { action: 'dashboard', rangeDays: 0 })
@@ -292,6 +330,23 @@ try {
       host.dispose()
       host.release()
     }
+
+    const failedHost = bootEviction(path.join(ROOT, 'failed-feed-home'), true)
+    try {
+      await makeCall(failedHost, 'evicted-response', false)
+      const failed = await waitFor(async () => {
+        const status = await query(failedHost, { action: 'ledger-status' })
+        return status.state === 'retrying' && status
+      }, 'failed feed status')
+      assert.equal(failed.pages, 0)
+      assert.equal(failed.lastSuccess, null)
+      assert.ok(Number.isFinite(failed.lastDurationMs) && failed.lastDurationMs >= 0)
+      assert.equal(failed.lastError, 'request failed', 'status omits raw private errors')
+      const count = failedHost.requestCount()
+      failedHost.dispose()
+      await delay(50)
+      assert.equal(failedHost.requestCount(), count, 'disposal cancels scheduled retry')
+    } finally { failedHost.dispose(); failedHost.release() }
 
     // Existing records from before response IDs were captured keep their old
     // estimate, visibly unconfirmed, after eviction and after a restart.

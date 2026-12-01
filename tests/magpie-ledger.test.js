@@ -145,4 +145,34 @@ answers.push(ok(page([row('good', 1, 'good'), row('bad', 2, 'bad')], [], 'x')))
 await assert.rejects(broken.syncPage(), /predicate failed/)
 assert.deepEqual(broken.snapshot(), original)
 
+// Disposing the host cancels an outstanding request without changing state.
+const lifecycle = new AbortController()
+let observedSignal
+const waiting = createMagpieLedger({ url: base, signal: lifecycle.signal, fetch: (_url, init) => {
+  observedSignal = init.signal
+  return new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+  })
+} })
+const checkpoint = waiting.snapshot()
+const inflight = waiting.syncPage()
+assert.equal(observedSignal.aborted, false)
+const cancellation = new Error('plugin disposed')
+lifecycle.abort(cancellation)
+await assert.rejects(inflight, (error) => error === cancellation)
+assert.equal(observedSignal.aborted, true)
+assert.deepEqual(waiting.snapshot(), checkpoint)
+await assert.rejects(waiting.syncPage(), (error) => error === cancellation)
+
+// Even a transport that ignores cancellation cannot commit its late result.
+const lateController = new AbortController()
+let release
+const late = createMagpieLedger({ url: base, signal: lateController.signal, fetch: () => new Promise((resolve) => { release = resolve }) })
+const lateCheckpoint = late.snapshot()
+const lateRequest = late.syncPage()
+lateController.abort(cancellation)
+release(ok(page([row('late', 1, 'late')], [], 'late1')))
+await assert.rejects(lateRequest, (error) => error === cancellation)
+assert.deepEqual(late.snapshot(), lateCheckpoint)
+
 console.log('magpie ledger tests passed')
