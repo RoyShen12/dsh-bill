@@ -462,7 +462,7 @@ console.log('session switching and snapshot restoration')
   const detailRows = detailList ? detailList.children.flat(Infinity) : []
   const subValue = text(detailRows[detailRows.indexOf(subLabel) + 1])
   assert(subLabel && /\d/.test(subValue) && !subValue.includes('?'), 'incomplete delegate details retain their known amount')
-  assert(text(subLabel).includes('cost.pendingShort'), 'pending delegate details carry a row-level status')
+  assert(text(subLabel) === 'dock.subagents', 'delegate subtotal does not carry a pending badge')
   assert(!text(loadedPartial).includes('dock.loading'), 'loading message clears after details arrive')
   partialDock.close()
 
