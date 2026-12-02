@@ -632,7 +632,7 @@ assert(/grid-template-columns:minmax\(0,1fr\) minmax\(0,max-content\)/.test(deta
 assert(/overflow:hidden/.test(labelCss) && /text-overflow:ellipsis/.test(labelCss) && /white-space:nowrap/.test(labelCss),
   'long labels truncate on one line')
 assert(/white-space:nowrap/.test(valueCss), 'numeric values stay on one line')
-assert(/el\('dt', \{ key: 'k' \+ i, title: row\[3\] \|\| row\[0\] \}/.test(source),
+assert(/el\('dt', \{ key: 'k' \+ i,[^}]*title: row\[3\] \|\| row\[0\]/.test(source),
   'truncated identifiers retain their full text in the title')
 
 console.log('type ramp')
