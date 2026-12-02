@@ -449,7 +449,7 @@ console.log('session switching and snapshot restoration')
   await settle('session-turns', 'partial-dock', { ...partialProjection, fx: { USD: 1, CNY: 1 } })
   const closedPartial = partialDock.render(partialProps)
   const partialButton = findNode(closedPartial, (node) => node.type === 'button')
-  assert(/\d/.test(text(partialButton)) && text(partialButton).includes('?'), 'pending headline keeps its known amount')
+  assert(/\d/.test(text(partialButton)) && !text(partialButton).includes('?'), 'pending headline keeps its known amount without a question mark')
   assert(partialButton.props['aria-label'].includes('cost.pending'), 'pending headline announces its status')
   partialButton.props.onClick()
   const loadingPartial = partialDock.render(partialProps)
@@ -457,11 +457,12 @@ console.log('session switching and snapshot restoration')
   assert(text(loadingPartial).includes('dock.ownCalls') && text(loadingPartial).includes('dock.ownCache'), 'open panel shows available own-session details while loading')
   await settle('session-cost', 'partial-dock', { totalUsd: 129.08, calls: 3, priced: false, subagents: { sessions: 2, totalUsd: 5, calls: 1, priced: false } })
   const loadedPartial = partialDock.render(partialProps)
-  const subLabel = findNode(loadedPartial, (node) => node.type === 'dt' && text(node) === 'dock.subagents')
+  const subLabel = findNode(loadedPartial, (node) => node.type === 'dt' && text(node).includes('dock.subagents'))
   const detailList = findNode(loadedPartial, (node) => node.type === 'dl')
   const detailRows = detailList ? detailList.children.flat(Infinity) : []
   const subValue = text(detailRows[detailRows.indexOf(subLabel) + 1])
-  assert(subLabel && /\d/.test(subValue) && subValue.includes('?'), 'incomplete delegate details retain their known amount')
+  assert(subLabel && /\d/.test(subValue) && !subValue.includes('?'), 'incomplete delegate details retain their known amount')
+  assert(text(loadedPartial).includes('cost.pending'), 'pending details explain their incomplete status')
   assert(!text(loadedPartial).includes('dock.loading'), 'loading message clears after details arrive')
   partialDock.close()
 
@@ -484,7 +485,7 @@ console.log('session switching and snapshot restoration')
   })
   coherent = coherentDock.render(coherentProps)
   const coherentHeadline = findNode(coherent, (node) => node.type === 'button')
-  assert(text(coherentHeadline).includes('60.00') && text(coherentHeadline).includes('?'), 'panel headline uses the same detail total as its model rows')
+  assert(text(coherentHeadline).includes('60.00') && !text(coherentHeadline).includes('?'), 'panel headline uses the same detail total as its model rows')
   assert(!text(coherentHeadline).includes('67.00'), 'detail snapshot does not double-count a live attempt without a watermark')
   assert(text(coherent).includes('55.00') && text(coherent).includes('5.00'), 'panel still shows both model amounts')
   coherentHeadline.props.onClick()
@@ -512,7 +513,7 @@ console.log('session switching and snapshot restoration')
   assert(!text(dock.render({ sessionId: 'cache-a' })).includes('99'), 'late B response cannot replace A')
   const pendingProjection = { totalUsd: 0, calls: 1, turns: [], pending: true }
   const projected = dock.render({ sessionId: 'cache-a', useProjection: (key, select) => key === 'billTurns' ? select(pendingProjection) : null })
-  assert(text(projected).includes('?'), 'a fresh pending projection takes precedence over a cached settled figure')
+  assert(text(projected).includes('—'), 'a fresh pending projection takes precedence over a cached settled figure')
   await settle('session-turns', 'cache-a', { turns: [], calls: 1, totalUsd: 1, pending: false })
   dock.close()
   const realNow = Date.now
@@ -610,6 +611,21 @@ assert(foreign.length === 0, 'every selector is scoped to .dshbill-*: ' + foreig
 // Hover without focus-visible is a mouse-only affordance; the shipped controls
 // carry both, and a keyboard user must be able to see where they are.
 assert(/:hover/.test(css) && /:focus-visible/.test(css), 'declares both hover and focus-visible states')
+
+console.log('dock panel responsive layout')
+const panelCss = /\.dshbill-panel\{([^}]*)\}/.exec(css)?.[1] || ''
+const detailsCss = /\.dshbill-panel-details\{([^}]*)\}/.exec(css)?.[1] || ''
+const labelCss = /\.dshbill-panel-details dt \.dshbill-name\{([^}]*)\}/.exec(css)?.[1] || ''
+const valueCss = /(?:^|\n)\s*\.dshbill-panel-details dd\{([^}]*)\}/.exec(css)?.[1] || ''
+assert(/width:min\(320px,calc\(100vw - 24px\)\)/.test(panelCss) && /max-width:calc\(100vw - 24px\)/.test(panelCss),
+  'panel width stays stable and fits a narrow viewport')
+assert(/grid-template-columns:minmax\(0,1fr\) minmax\(0,max-content\)/.test(detailsCss) && /overflow-x:hidden/.test(detailsCss),
+  'labels yield space to intrinsic-width values without horizontal scrolling')
+assert(/overflow:hidden/.test(labelCss) && /text-overflow:ellipsis/.test(labelCss) && /white-space:nowrap/.test(labelCss),
+  'long labels truncate on one line')
+assert(/white-space:nowrap/.test(valueCss), 'numeric values stay on one line')
+assert(/el\('dt', \{ key: 'k' \+ i, title: row\[3\] \|\| row\[0\] \}/.test(source),
+  'truncated identifiers retain their full text in the title')
 
 console.log('type ramp')
 // Every size comes from the design system's composite font tokens — no literal
