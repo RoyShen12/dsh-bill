@@ -480,14 +480,20 @@ console.log('session switching and snapshot restoration')
   coherentDock.render(coherentProps)
   await settle('session-cost', 'coherent-dock', {
     totalUsd: 55, calls: 2, priced: false, fx: { USD: 1, CNY: 1 },
-    byModel: [{ provider: 'p', model: 'legacy', usd: 55, calls: 2, priced: false }],
+    byModel: [
+      { provider: 'magpie', model: 'group/flash', displayName: 'Legacy Estimate', usd: 50, calls: 1, priced: false },
+      { provider: 'magpie', model: 'group/flash', actualProvider: 'provider', actualModel: 'actual-flash', usd: 5, calls: 1, priced: true },
+    ],
     subagents: { sessions: 1, totalUsd: 5, calls: 1, priced: true, byModel: [{ provider: 'p', model: 'child', usd: 5, calls: 1, priced: true }] },
   })
   coherent = coherentDock.render(coherentProps)
   const coherentHeadline = findNode(coherent, (node) => node.type === 'button')
   assert(text(coherentHeadline).includes('60.00') && !text(coherentHeadline).includes('?'), 'panel headline uses the same detail total as its model rows')
   assert(!text(coherentHeadline).includes('67.00'), 'detail snapshot does not double-count a live attempt without a watermark')
-  assert(text(coherent).includes('55.00') && text(coherent).includes('5.00'), 'panel still shows both model amounts')
+  assert(text(coherent).includes('50.00') && text(coherent).includes('5.00'), 'panel still shows model amounts')
+  const actualLabel = findNode(coherent, (node) => node.type === 'dt' && node.props?.title === 'group/flash → provider/actual-flash')
+  assert(actualLabel && text(actualLabel) === 'actual-flash', 'resolved route displays only the actual model')
+  assert(text(coherent).includes('cost.actualModelUnknown') && !text(coherent).includes('Legacy Estimate'), 'unresolved route does not invent an actual model')
   coherentHeadline.props.onClick()
   const coherentClosed = coherentDock.render(coherentProps)
   assert(text(findNode(coherentClosed, (node) => node.type === 'button')).includes('60.00'), 'closing the panel keeps the same complete fold in the pill')
