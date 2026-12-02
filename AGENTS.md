@@ -18,7 +18,7 @@
 - `Config` 用 Standard Schema（`~standard`），不用 schemastery：宿主投影不出 JSON Schema，插件管理页没有配置表单，配置项在插件自己的设置页里改。
 - `POST /dsh-bill/api` 是浏览器半边唯一入口；`webServer.register` 对重复 `(kind, path)` 抛错，注册必须包在 `ctx.effect` 里，否则热重载会留下重影路由，表现为改动不生效。
 - 计价顺序：本机 magpie 价目表 → models.dev / OpenRouter → 内置历史快照。目录刷新本身是被请求驱动的惰性检查，因此另有一个 5 分钟的生命周期 tick 去问「过期没有」（小时窗口不依赖面板被打开）；捕获到未计价的调用时限频（5 分钟）强制重取一次 magpie 列表。两种情况都会把 ring 里 `usd: null` 的行补价；不改已计价的 `usd`（价格是时间轴），新价只影响新调用；匹配不到的模型名标记为未计价，不估算。rollup 里 `priced: false` 的归档汇总行（非 `group/*`）在目录能给出价格时同样被补价：行级只有聚合 token 桶，按目录**基础价**重算、旧值存 `legacyUsd`，delta 精确进总额并按天调用数比例分摊到 `byDay`（近似分摊），不能回溯每次请求的上下文阶梯价（如 256K 以上 ×2）和峰谷时刻。
-- 报表的 `byModel` 行按「裸模型名（路径最后一段、去掉 `:nitro` 类服务层后缀）+ 费率卡签名（输入/输出/缓存读单价与币种，6 位小数归一）」在展示时合并（`mergeModelRows`）：同一模型经多个传输（直连 + 各 magpie 协议入口）的重复行合一，费率不同的变体（如 priority 阶梯）保持分行。对已对账的 `group/*` 调用，合并键用账本给出的 actualModel，未对账的按组名自聚；行身份（显示名、费率卡）取金额最大的贡献行。
+- 报表的 `byModel` 行按「裸模型名（路径最后一段、去掉 `:nitro` 类服务层后缀）+ 费率卡签名（输入/输出/缓存读单价与币种，6 位小数归一）」；裸名再做标点归一（连字符与点等价，`-1017` 类日期快照是不同检查点保持分行）在展示时合并（`mergeModelRows`）：同一模型经多个传输（直连 + 各 magpie 协议入口）的重复行合一，费率不同的变体（如 priority 阶梯）保持分行。对已对账的 `group/*` 调用，合并键用账本给出的 actualModel，未对账的按组名自聚；行身份（显示名、费率卡）取金额最大的贡献行。
 - 运行态数据只写 `<DSH home>/dsh-bill/`（`records.jsonl`、`rollup.json`、`prefs.json`）。`rollup.json` 承载已被压缩掉的明细汇总，不能当缓存删除。
 - 不修改 `~/.dsh` 的 profile 配置与安装（`cordis.patch.yml`、profile 定义），不跑 `pnpm/npm install`。
 
