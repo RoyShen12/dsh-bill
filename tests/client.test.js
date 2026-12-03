@@ -506,6 +506,92 @@ console.log('session switching and snapshot restoration')
   delete document.addEventListener
   delete document.removeEventListener
 
+  // Expanding routing groups reveals each group's actual provider/model IDs.
+  document.addEventListener = () => {}
+  document.removeEventListener = () => {}
+  const groupDock = hookHarness(components['conversation.composer.dock'])
+  const groupProps = { sessionId: 'group-dock', t: (key) => key }
+  groupDock.render(groupProps)
+  await settle('session-cost', 'group-dock', {
+    totalUsd: 6, calls: 2, priced: true, fx: { USD: 1, CNY: 1 },
+    byModel: [
+      { provider: 'magpie', model: 'group/deepseek-flash', actualProvider: 'workbuddy', actualModel: 'deepseek-v4.1-flash', usd: 9, calls: 2, priced: true },
+      { provider: 'direct', model: 'gpt-6', usd: 1, calls: 1, priced: true },
+    ],
+    directModels: [
+      { provider: 'direct', model: 'gpt-6', usd: 1, calls: 1, priced: true },
+    ],
+    groupRoutes: [
+      {
+        model: 'group/deepseek-flash', usd: 5, calls: 1, priced: true,
+        targets: [
+          { actualProvider: 'workbuddy', actualModel: 'deepseek-v4.1-flash', usd: 5, calls: 1, priced: true },
+        ],
+      },
+    ],
+    subagents: {
+      sessions: 2, totalUsd: 4, calls: 1, priced: true,
+      byModel: [
+        { provider: 'magpie', model: 'group/deepseek-flash', actualProvider: 'volcengine-ark-agentplan-dx', actualModel: 'deepseek-v4.1-flash', usd: 4, calls: 1, priced: true },
+      ],
+      directModels: [],
+      groupRoutes: [
+        {
+          model: 'group/deepseek-flash', usd: 4, calls: 1, priced: true,
+          targets: [
+            { actualProvider: 'volcengine-ark-agentplan-dx', actualModel: 'deepseek-v4.1-flash', usd: 4, calls: 1, priced: true },
+          ],
+        },
+      ],
+    },
+  })
+  const groupPill = findNode(groupDock.render(groupProps), (node) => node.type === 'button')
+  groupPill.props.onClick()
+  let groupRendered = groupDock.render(groupProps)
+  const expandBtn = findNode(groupRendered, (node) => node.type === 'button' && text(node) === 'groups.expand')
+  assert(expandBtn !== null, 'dock panel offers an expand routing groups button when group/* calls exist')
+  assert(!text(groupRendered).includes('volcengine-ark-agentplan-dx/deepseek-v4.1-flash'), 'collapsed dock hides provider-level routing group targets')
+  expandBtn.props.onClick()
+  groupRendered = groupDock.render(groupProps)
+  const collapseBtn = findNode(groupRendered, (node) => node.type === 'button' && text(node) === 'groups.collapse')
+  assert(collapseBtn !== null && collapseBtn.props['aria-pressed'] === true, 'clicking expand switches the button to collapse')
+  assert(text(groupRendered).includes('group/deepseek-flash'), 'expanded dock displays the routing group name')
+  assert(text(groupRendered).includes('workbuddy/deepseek-v4.1-flash') && text(groupRendered).includes('volcengine-ark-agentplan-dx/deepseek-v4.1-flash'),
+    'expanded dock displays every routed provider/model ID')
+  assert(text(groupRendered).includes('gpt-6'), 'expanded dock preserves non-group direct models')
+  collapseBtn.props.onClick()
+  groupRendered = groupDock.render(groupProps)
+  assert(!text(groupRendered).includes('volcengine-ark-agentplan-dx/deepseek-v4.1-flash'), 'collapsing restores the merged model list')
+  groupDock.close()
+
+  const groupDash = hookHarness(Dashboard)
+  const dashProps = { scope: 'session', sessionId: 'group-dash', t: (key) => key }
+  groupDash.render(dashProps)
+  await settle('dashboard', 'group-dash', {
+    calls: 2, totalUsd: 9, priced: true, fx: { USD: 1, CNY: 1 },
+    byModel: [{ provider: 'magpie', model: 'group/deepseek-flash', actualProvider: 'workbuddy', actualModel: 'deepseek-v4.1-flash', usd: 9, calls: 2, inputTokens: 20, outputTokens: 10, priced: true }],
+    directModels: [],
+    groupRoutes: [{
+      model: 'group/deepseek-flash', usd: 9, calls: 2, inputTokens: 20, outputTokens: 10, priced: true,
+      targets: [
+        { actualProvider: 'workbuddy', actualModel: 'deepseek-v4.1-flash', usd: 5, calls: 1, inputTokens: 10, outputTokens: 5, priced: true },
+        { actualProvider: 'volcengine-ark-agentplan-dx', actualModel: 'deepseek-v4.1-flash', usd: 4, calls: 1, inputTokens: 10, outputTokens: 5, priced: true },
+      ],
+    }],
+    timelineDays: [], timelineHours: [], heatmap: [], byPurpose: [], bySession: [],
+  })
+  let dashRendered = groupDash.render(dashProps)
+  const dashExpand = findNode(dashRendered, (node) => node.type === 'button' && text(node) === 'groups.expand')
+  assert(dashExpand !== null, 'report model table offers an expand routing groups button')
+  assert(!text(dashRendered).includes('volcengine-ark-agentplan-dx/deepseek-v4.1-flash'), 'collapsed report hides merged provider targets')
+  dashExpand.props.onClick()
+  dashRendered = groupDash.render(dashProps)
+  assert(text(dashRendered).includes('workbuddy/deepseek-v4.1-flash') && text(dashRendered).includes('volcengine-ark-agentplan-dx/deepseek-v4.1-flash'),
+    'expanded report lists every routed provider/model ID')
+  groupDash.close()
+  delete document.addEventListener
+  delete document.removeEventListener
+
   const dock = hookHarness(components['conversation.composer.dock'])
   dock.render({ sessionId: 'cache-a' })
   await settle('session-turns', 'cache-a', { turns: [], calls: 1, totalUsd: 1, pending: false })
