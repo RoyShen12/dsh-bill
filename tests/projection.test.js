@@ -9,7 +9,7 @@
  * Run: node tests/projection.test.js
  */
 import plugin, { Config } from '../lib/index.js'
-import { billLiveProjection as live, billTurnsProjection as unit, createProjections } from '../lib/projection.js'
+import { billTurnsProjection as unit, createProjections, usageOfEvent } from '../lib/projection.js'
 import { mergeOverrides } from '../lib/pricing.js'
 
 let failed = 0
@@ -24,10 +24,6 @@ const usage = (input, output, read = 0, write = 0) => ({
   inputTokens: input, outputTokens: output, cacheReadTokens: read, cacheWriteTokens: write,
 })
 const fold = (events) => events.reduce((state, ev) => unit.apply(state, ev), unit.init())
-const foldLive = (events) => events.reduce((state, ev) => live.apply(state, ev), live.init())
-/** One text fragment per entry, streamed for one attempt. */
-const stream = (turn, step, texts) => texts.map((text) =>
-  event('assistant/chunk', { turn, step, chunk: { type: 'text-delta', text } }))
 
 const HEADER = event('request/header', {
   header: { config: { provider: 'deepseek-official', model: 'deepseek-chat' } },
@@ -102,6 +98,7 @@ console.log('the unit carries the DSH 0.1.7 registry shape too')
 // a checkpointed row through `stateSchema` before resuming from it. Missing
 // either, the per-turn line silently never renders.
 assert(unit.wire?.viewSchema.parse(unit.wire.view(multi)).calls === 3, 'wire.view is the same whole value')
+assert(unit.wire?.summary === false, 'the per-turn ledger is excluded from Session list summaries')
 const roundTripped = JSON.parse(JSON.stringify(multi))
 assert(unit.stateSchema.parse(roundTripped) === roundTripped, 'a checkpointed state parses back')
 let rejected = false
@@ -168,10 +165,6 @@ assert(groupView.turns[0].attempts[0].requestedModel === 'group/auto' && groupVi
 const idless = [groupHeader, event('assistant/message', { turn: 1, step: 0, message: {}, usage: usage(50, 1) })]
   .reduce(custom.apply, custom.init({ id: 'idless' }))
 assert(custom.view(idless).turns[0].usd === null, 'a historical group call without response ID stays pending')
-const liveGroup = createProjections((record) => ({ usd: record.model === 'group/auto' ? 99 : 1 }), () => null).billLiveProjection
-const liveGroupState = [groupHeader, event('step/start', { turn: 0, step: 0 }), ...stream(0, 0, ['x'.repeat(64)])]
-  .reduce(liveGroup.apply, liveGroup.init())
-assert(liveGroup.view(liveGroupState).usd === null, 'a running group call has no invented output price')
 const noLedger = createProjections(() => ({ usd: 7, displayName: 'other group' })).billTurnsProjection
 const noLedgerState = [groupHeader, groupMessage].reduce(noLedger.apply, noLedger.init())
 assert(noLedger.view(noLedgerState).totalUsd === 7, 'a group route falls back to the catalog when reconciliation is disabled')
@@ -184,101 +177,56 @@ const inheritedState = [groupHeader, groupChunk, groupMessage, secondMessage].re
 assert(inheritedState.totals.calls === 1 && inheritedState.turns[0].attempts[0].model === 'known',
   'a fork excludes inherited billing but retains inherited route headers')
 
-console.log('the open step is estimated from what has actually streamed')
-// 100 characters of output, published at the 64-character quantum and priced
-// at the harness's own four-characters-per-token density.
-const openEvents = [
-  HEADER,
-  event('step/start', { turn: 0, step: 0 }),
-  ...stream(0, 0, ['x'.repeat(100)]),
+console.log('DSH 0.3 embeds attempt streams in settlement events')
+// DSH 0.3 no longer logs top-level assistant/chunk events: the compact stream
+// (including its raw usage chunk) rides on assistant/message or
+// assistant/attempt. `usageOfEvent` reads both shapes, preferring data.usage.
+const streamedUsage = [
+  { type: 'text-chunks', time0: 1, index: 0, dt: [], texts: ['hello'] },
+  { type: 'chunk', time: 2, chunk: { type: 'usage', usage: usage(100, 20) } },
+  { type: 'chunk', time: 3, chunk: { type: 'finish', reason: { kind: 'stop' } } },
 ]
-const open = foldLive(openEvents)
-const estimate = live.wire.viewSchema.parse(live.view(open))
-assert(estimate !== null && estimate.turn === 0 && estimate.step === 0, 'the estimate names its attempt')
-assert(estimate.outputTokens === 16, 'published characters over four (got ' + estimate.outputTokens + ')')
-// The same output tokens through the exact path cost the same, because both go
-// through `priceRecord` at the same instant — so peak/off-peak and the
-// catalogue cannot make the estimate and the bill disagree.
-const sameTokens = unit.view(fold([
-  HEADER,
-  event('assistant/message', { turn: 0, step: 0, message: {}, usage: usage(0, 16) }),
-]))
-assert(estimate.usd > 0 && Math.abs(estimate.usd - sameTokens.totalUsd) <= Math.abs(estimate.usd) * 1e-9,
-  'the estimate prices like a settled call of the same output (got ' + estimate.usd + ' vs ' + sameTokens.totalUsd + ')')
-
-console.log('the estimate is replaced by the settled figure, never added to it')
-// A turn whose stream was observed and one whose stream was not must bill the
-// same: the estimate is a view of work in progress, not a second ledger.
-const settledEvents = [
-  ...openEvents,
-  event('assistant/message', { turn: 0, step: 0, message: {}, usage: usage(1000, 120) }),
+const streamedMessage = event('assistant/message', {
+  turn: 0, step: 0,
+  message: { source: { provider: 'deepseek-official', model: 'deepseek-chat' } },
+  stream: streamedUsage,
+})
+assert(usageOfEvent(streamedMessage)?.outputTokens === 20, 'usage is read from the embedded stream')
+const fromStream = fold([HEADER, streamedMessage])
+assert(fromStream.totals.calls === 1 && fromStream.totals.outputTokens === 20,
+  'a message without data.usage still bills its embedded usage')
+const attemptUsage = [
+  { type: 'chunk', time: 1, chunk: { type: 'usage', usage: usage(40, 5) } },
 ]
-const streamed = settledEvents.reduce((state, ev) => unit.apply(state, ev), unit.init())
-const plain = fold([
+const fromAttempt = fold([
   HEADER,
-  event('assistant/message', { turn: 0, step: 0, message: {}, usage: usage(1000, 120) }),
+  event('assistant/attempt', { turn: 0, step: 0, stream: attemptUsage }),
 ])
-assert(unit.view(streamed).totalUsd === unit.view(plain).totalUsd, 'the estimate never entered the total')
-assert(unit.view(streamed).settled.turn === 0 && unit.view(streamed).settled.step === 0,
-  'the value names the attempt whose usage landed')
-assert(unit.view(plain).settled !== null && unit.view(plain).settled.step === 0, 'and it is derived from usage alone')
-assert(unit.view(unit.init()).settled === null, 'an empty log has settled nothing')
-assert(live.view(foldLive(settledEvents)) === null, 'the estimate is gone the moment the attempt settles')
-assert(live.view(live.apply(foldLive(openEvents), event('step/end', { turn: 0, step: 0 }))) === null,
-  'a step that ends without a message clears it too')
+assert(fromAttempt.totals.calls === 1 && fromAttempt.totals.inputTokens === 40,
+  'a failed attempt settles its embedded usage')
 
-console.log('publication is quantized, so one fragment is not one frame')
-const below = foldLive([HEADER, event('step/start', { turn: 0, step: 0 }), ...stream(0, 0, ['z'.repeat(63)])])
-assert(live.view(below) === null, 'a fragment under the quantum publishes nothing')
-const at = live.apply(below, stream(0, 0, ['z'])[0])
-const published = live.view(at)
-assert(published !== null && published.outputTokens === 16, 'crossing the quantum publishes the estimate')
-assert(live.view(live.apply(at, stream(0, 0, ['z'])[0])) === published,
-  'a fragment that does not cross the next quantum reuses the published value')
-
-console.log('a retry estimates the new attempt, not both')
-const retried = foldLive([
+console.log('a retried attempt is a new billable attempt for the same step')
+const retried = fold([
   HEADER,
-  event('step/start', { turn: 0, step: 0 }),
-  ...stream(0, 0, ['a'.repeat(200)]),
+  event('assistant/attempt', { turn: 0, step: 0, stream: attemptUsage }),
   event('llm/retry-started', { turn: 0, step: 0 }),
-  ...stream(0, 0, ['b'.repeat(64)]),
+  event('assistant/message', { turn: 0, step: 0, message: {}, usage: usage(120, 30) }),
 ])
-assert(live.view(retried).outputTokens === 16,
-  'only the surviving attempt is counted (got ' + live.view(retried).outputTokens + ')')
+assert(retried.totals.calls === 2 && retried.totals.inputTokens === 160 && retried.totals.outputTokens === 35,
+  'the retry adds to the turn instead of replacing the failed attempt')
+assert(retried.turns.length === 1 && retried.turns[0].calls === 2 && retried.turns[0].attempts.length === 2,
+  'both attempts stay in the turn row')
+assert(unit.view(retried).settled?.step === 0, 'the settled watermark names the newest attempt')
 
-console.log('an unpriced model estimates nothing rather than zero')
-const unpriced = foldLive([
-  event('request/header', { header: { config: { provider: 'x', model: 'no-such-model-xyz' } } }),
-  event('step/start', { turn: 0, step: 0 }),
-  ...stream(0, 0, ['c'.repeat(200)]),
+console.log('without a retry boundary the settlement still replaces its attempt')
+const replaced = fold([
+  HEADER,
+  event('assistant/attempt', { turn: 0, step: 0, stream: attemptUsage }),
+  event('assistant/message', { turn: 0, step: 0, message: {}, usage: usage(120, 30) }),
 ])
-assert(live.view(unpriced).usd === null, 'the estimate is null, not 0')
+assert(replaced.totals.calls === 1 && replaced.totals.inputTokens === 120,
+  'a repeated step sample replaces rather than doubles without llm/retry-started')
 
-console.log('non-output events leave the live unit alone')
-const idle = foldLive([HEADER, event('step/start', { turn: 0, step: 0 })])
-assert(live.apply(idle, event('tool/call', { turn: 0, step: 0, callId: 'c', name: 'bash', arguments: '{}' })) === idle,
-  'a tool call is not streamed output')
-assert(live.apply(idle, event('assistant/chunk', { turn: 0, step: 0, chunk: { type: 'usage', usage: usage(1, 1) } })) === idle,
-  'a usage fragment is not streamed output')
-
-console.log('the live unit carries the registry shape too')
-assert(live.wire?.viewSchema.parse(null) === null, 'no attempt streaming is a valid value')
-assert(live.wire.viewSchema.parse(live.view(at)).turn === 0, 'wire.view is the same value')
-const closedLive = live.init()
-assert(live.stateSchema.parse(closedLive) === closedLive, 'a closed checkpoint parses back as itself')
-// A checkpoint outlives the process that watched the stream, so an attempt
-// restored from one is cleared rather than served: an estimate nobody can
-// settle must not reach the screen.
-const restoredLive = live.stateSchema.parse(JSON.parse(JSON.stringify(at)))
-assert(restoredLive.turn === null && restoredLive.chars === 0, 'a checkpointed attempt is cleared on restore')
-assert(live.view(restoredLive) === null, 'and it serves no estimate')
-let liveRejected = false
-try { live.stateSchema.parse({ chars: 'nope' }) } catch { liveRejected = true }
-assert(liveRejected, 'a malformed checkpoint is refused, so the host refolds from init')
-let liveValueRejected = false
-try { live.wire.viewSchema.parse({ turn: 0, step: 0, outputTokens: 16 }) } catch { liveValueRejected = true }
-assert(liveValueRejected, 'a value missing its amount is refused')
 
 console.log('repricing is cached on row identity')
 // view() runs on every read AND every change, and apply() replaces exactly one

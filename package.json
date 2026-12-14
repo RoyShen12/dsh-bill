@@ -36,7 +36,8 @@
     "./package.json": "./package.json"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.2"
   },
   "dependencies": {
     "llm-pricing": "^0.20.0"
@@ -65,7 +66,7 @@
   "scripts": {
     "docs:pair": "node scripts/i18n-pair.mjs",
     "check": "node --check lib/index.js && node --check lib/pricing.js && node --check lib/attribution.js && node --check lib/client.js && node --check lib/projection.js && node --check lib/hostkit.js && node --check lib/magpie.js && node --check lib/magpie-ledger.js && node --check lib/pending-rollup.js && node --check lib/route-claims.js",
-    "test": "node tests/route-claims.test.js && node tests/magpie-ledger.test.js && node tests/pending-rollup.test.js && node tests/route-billing.test.js && node tests/magpie.test.js && node tests/pricing-sync.test.js && node tests/pricing.test.js && node tests/attribution.test.js && node tests/client.test.js && node tests/rollup.test.js && node tests/window.test.js && node tests/backfill.test.js && node tests/delegated.test.js && node tests/carriers.test.js && node tests/projection.test.js && node tests/hostkit.test.js && node tests/prefs.test.js && node tests/dsh-home.test.js && node tests/periods.test.js && node tests/cache-ttl.test.js && node scripts/i18n-pair.mjs",
+    "test": "node tests/route-claims.test.js && node tests/magpie-ledger.test.js && node tests/pending-rollup.test.js && node tests/route-billing.test.js && node tests/magpie.test.js && node tests/pricing-sync.test.js && node tests/pricing.test.js && node tests/attribution.test.js && node tests/client.test.js && node tests/rollup.test.js && node tests/window.test.js && node tests/backfill.test.js && node tests/delegated.test.js && node tests/carriers.test.js && node tests/projection.test.js && node tests/live.test.js && node tests/hostkit.test.js && node tests/prefs.test.js && node tests/dsh-home.test.js && node tests/periods.test.js && node tests/cache-ttl.test.js && node scripts/i18n-pair.mjs",
     "prepublishOnly": "npm run check && npm test"
   },
   "peerDependencies": {

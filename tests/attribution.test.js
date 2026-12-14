@@ -56,6 +56,56 @@ assert(byCat.media > 0, 'image attachment is counted')
 assert(byCat['tool-write'] === '{"old":"' .length + 400 + 2 + 2, 'write tool args + receipt bill to the tool')
 assert(byCat.model === 300 + 120 + '{"path":"/tmp/a"}'.length, 'assistant text/thinking/read-args are model output')
 
+console.log('DSH 0.3 request shape (role system / tool / developer, typed sources, file blocks)')
+const patchArgs = JSON.stringify({ patch: 'p'.repeat(100) })
+const targetFile = { type: 'file', attachment: { attachmentId: 'sha256:0123456789abcdef', name: 'notes.txt', bytes: 123 } }
+const targetOptions = {
+  tools: [{ name: 'read', description: 'y'.repeat(200), parameters: {} }],
+  messages: [
+    { role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 's'.repeat(1000) }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'u'.repeat(50) }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>' + 'r'.repeat(100) }] },
+    { role: 'user', source: { kind: 'repeat-tool-reminder' }, content: [{ type: 'text', text: 'reminder '.repeat(20) }] },
+    {
+      role: 'assistant', source: { kind: 'model', provider: 'p', model: 'm' },
+      content: [
+        { type: 'reasoning', text: 't'.repeat(300) },
+        { type: 'text', text: 'a'.repeat(120) },
+        { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"path":"/tmp/a"}' },
+        { type: 'tool-call', id: 'c2', name: 'bash', arguments: '{"command":"git diff --stat"}' },
+        { type: 'tool-call', id: 'c3', name: 'apply_patch', arguments: patchArgs },
+      ],
+    },
+    { role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' }, content: [{ type: 'text', text: 'f'.repeat(5000) }] },
+    { role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' }, content: [{ type: 'text', text: 'g'.repeat(800) }] },
+    { role: 'tool', toolCallId: 'c3', source: { kind: 'tool', callId: 'c3' }, content: [{ type: 'text', text: 'ok' }] },
+    { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'read' }] },
+    { role: 'user', source: { kind: 'user' }, content: [targetFile] },
+  ],
+}
+const targetSegments = segmentsOf(targetOptions)
+const targetCat = {}
+for (const s of targetSegments) targetCat[s.cat] = (targetCat[s.cat] ?? 0) + s.chars
+assert(targetCat.system === 1000 + JSON.stringify(targetOptions.tools).length
+  + JSON.stringify({ type: 'tool-addition', toolName: 'read' }).length,
+  'system-role prompt, tool schemas and developer tool-update blocks bill as system')
+assert(targetSegments[0].sub === DETAILS.systemPrompt, 'the leading system message is the first segment')
+assert(targetSegments[1].sub === DETAILS.toolSchema, 'tool schemas follow the leading system prompt')
+assert(targetCat.user === 50, 'only the typed human prompt lands in what you typed')
+assert(targetCat.scaffold === 117 + 'reminder '.repeat(20).length,
+  'typed injected-context sources are reminders, even without a tag')
+assert(targetCat['tool-read'] === 5000, 'role-tool read result is attributed to read')
+assert(targetCat.terminal === '{"command":"git diff --stat"}'.length + 800, 'role-tool shell result joins its call')
+assert(targetCat['tool-write'] === patchArgs.length + 2, 'apply_patch arguments and receipt bill to tool input')
+assert(targetCat.model === 300 + 120 + '{"path":"/tmp/a"}'.length, 'assistant content stays model output')
+assert(targetCat.media === JSON.stringify(targetFile.attachment).length, 'file block counts as an attachment')
+assert(targetSegments[targetSegments.length - 1].cat === 'media', 'the file attachment keeps provider order')
+const delegatedSegments = segmentsOf({
+  messages: [{ role: 'user', source: { kind: 'agent-message' }, content: [{ type: 'text', text: 'm'.repeat(40) }] }],
+})
+assert(delegatedSegments.length === 1 && delegatedSegments[0].cat === 'model' && delegatedSegments[0].chars === 40,
+  'an agent-message from a parent model counts as model output')
+
 console.log('order is provider order (cache prefix depends on it)')
 assert(segments[0].cat === 'system', 'system prompt is first')
 assert(segments[segments.length - 1].cat === 'media', 'last user block is last')

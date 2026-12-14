@@ -471,7 +471,7 @@ console.log('session switching and snapshot restoration')
   const coherentDock = hookHarness(components['conversation.composer.dock'])
   const coherentProjection = { totalUsd: 40, calls: 1, turns: [], pending: true, settled: { turn: 1, step: 1 } }
   const coherentProps = { sessionId: 'coherent-dock', t: (key) => key, useProjection: (key, select) =>
-    key === 'billTurns' ? select(coherentProjection) : key === 'billLive' ? { turn: 2, step: 2, usd: 7 } : null }
+    key === 'billTurns' ? select(coherentProjection) : null }
   let coherent = coherentDock.render(coherentProps)
   assert(held.filter((entry) => entry.payload.action === 'session-cost' && entry.payload.sessionId === 'coherent-dock').length === 1, 'closed pill requests one complete fold')
   assert(!held.some((entry) => entry.payload.action === 'session-subagents' && entry.payload.sessionId === 'coherent-dock'), 'closed pill does not duplicate delegated recovery')
@@ -489,7 +489,7 @@ console.log('session switching and snapshot restoration')
   coherent = coherentDock.render(coherentProps)
   const coherentHeadline = findNode(coherent, (node) => node.type === 'button')
   assert(text(coherentHeadline).includes('60.00') && !text(coherentHeadline).includes('?'), 'panel headline uses the same detail total as its model rows')
-  assert(!text(coherentHeadline).includes('67.00'), 'detail snapshot does not double-count a live attempt without a watermark')
+  assert(!text(coherentHeadline).includes('67.00'), 'a host without a live estimate shows only the detail fold')
   assert(text(coherent).includes('50.00') && text(coherent).includes('5.00'), 'panel still shows model amounts')
   const actualLabel = findNode(coherent, (node) => node.type === 'dt' && node.props?.title === 'group/flash → provider/actual-flash')
   assert(actualLabel && text(actualLabel) === 'actual-flash', 'resolved route displays only the actual model')
@@ -503,6 +503,51 @@ console.log('session switching and snapshot restoration')
   const switchedCoherent = coherentDock.render({ ...coherentProps, sessionId: 'coherent-other' })
   assert(!text(switchedCoherent).includes('60.00'), 'switching sessions cannot reuse the previous detailed headline')
   coherentDock.close()
+
+  // The live estimate arrives on the host poll (DSH 0.3 has no durable chunk
+  // events to push it through a session projection). The detail response owns the
+  // current fold, so its `live` is added unless the projection's settled
+  // watermark already covers that attempt.
+  const liveDock = hookHarness(components['conversation.composer.dock'])
+  const liveProjection = { totalUsd: 1, calls: 1, turns: [], pending: false, settled: { turn: 0, step: 0 } }
+  const liveProps = { sessionId: 'live-dock', t: (key) => key, useProjection: (key, select) => key === 'billTurns' ? select(liveProjection) : null }
+  liveDock.render(liveProps)
+  await settle('session-cost', 'live-dock', {
+    totalUsd: 1, calls: 1, priced: true, fx: { USD: 1, CNY: 1 },
+    live: { turn: 1, step: 0, outputTokens: 16, usd: 2 },
+  })
+  const liveHeadline = findNode(liveDock.render(liveProps), (node) => node.type === 'button')
+  assert(text(liveHeadline).includes('3.00'), 'the dock adds the host-pushed live estimate to the settled total')
+  const liveDockSame = hookHarness(components['conversation.composer.dock'])
+  const sameProjection = { totalUsd: 1, calls: 1, turns: [], pending: false, settled: { turn: 1, step: 1 } }
+  const sameProps = { sessionId: 'live-dock-same', t: (key) => key, useProjection: (key, select) => key === 'billTurns' ? select(sameProjection) : null }
+  liveDockSame.render(sameProps)
+  await settle('session-cost', 'live-dock-same', {
+    totalUsd: 1, calls: 1, priced: true, fx: { USD: 1, CNY: 1 },
+    live: { turn: 1, step: 1, outputTokens: 16, usd: 2 },
+  })
+  const sameHeadline = findNode(liveDockSame.render(sameProps), (node) => node.type === 'button')
+  assert(text(sameHeadline).includes('1.00') && !text(sameHeadline).includes('3.00'),
+    'a live estimate covered by the settled watermark is not added again')
+  liveDock.close()
+  liveDockSame.close()
+
+  // The session-turns feed can carry the estimate before the detail fold
+  // arrives; seeing it must also restart the detail poll while the estimate is
+  // moving without a spend revision.
+  const feedDock = hookHarness(components['conversation.composer.dock'])
+  const feedProjection = { totalUsd: 1, calls: 1, turns: [], pending: false, settled: { turn: 0, step: 0 } }
+  const feedProps = { sessionId: 'live-feed', t: (key) => key, useProjection: (key, select) => key === 'billTurns' ? select(feedProjection) : null }
+  feedDock.render(feedProps)
+  await settle('session-turns', 'live-feed', {
+    turns: [], totalUsd: 1, calls: 1, pending: false, fx: { USD: 1, CNY: 1 },
+    settled: { turn: 0, step: 0 }, live: { turn: 1, step: 0, outputTokens: 16, usd: 2 },
+  })
+  const feedHeadline = findNode(feedDock.render(feedProps), (node) => node.type === 'button')
+  assert(text(feedHeadline).includes('3.00'), 'the session-turns feed shows the live estimate before the detail arrives')
+  assert(held.filter((entry) => entry.payload.action === 'session-cost' && entry.payload.sessionId === 'live-feed').length >= 2,
+    'an open live estimate keeps the detail poll refreshing')
+  feedDock.close()
   delete document.addEventListener
   delete document.removeEventListener
 

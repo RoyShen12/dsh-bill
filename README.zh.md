@@ -30,6 +30,10 @@ dsh plugin --profile desktop add "file:$((Resolve-Path -LiteralPath $archive).Pa
 
 **Web 命令行版：** 运行 `dsh plugin --profile web add dsh-bill`，然后重启 `dsh web`。
 
+## 兼容性
+
+要求 DSH `^0.3.0-rc.2`（`engines.dsh`）。已按该版本的 `billTurns` session projection（`stateSchema` + `wire`，且不进入 Session 列表摘要）、`agent/assistant-stream` 实时估算、`llm/stream` 捕获、`sessionQuery`、余额查询用的 `ctx.deepseekAuth` 与需认证的 `/dsh-bill/api` 路由核对。本 fork 上一次有记录的验证是在 DSH `0.2.2-rc.1`（升级基线为 0.2.2 系列）；2026-12-14 的迁移将兼容下限提高到 `0.3.0-rc.2`。
+
 ## 功能
 
 - **成本归因** —— 按内容类型拆分账单:工具输出、模型输出、系统提示词、终端命令(按 `git` / `pnpm` / `rg` 分组)、工具输入、附件、系统提醒、用户输入。旭日图可下钻。
@@ -127,14 +131,14 @@ dsh plugin --profile desktop add "file:$((Resolve-Path -LiteralPath $archive).Pa
 
 | 层 | 实现 |
 | --- | --- |
-| 捕获 | 监听 `llm/stream` waterfall,包装流观察 `usage` chunk,原样透传 |
+| 捕获 | 监听 `llm/stream` waterfall,包装流观察 `usage` chunk,原样透传;实时估算跟随宿主的 `agent/assistant-stream` 帧 |
 | 计价 | 按调用时刻交由 `llm-pricing` 解析目录 / 峰谷 / 覆盖价 |
-| 归因 | 捕获时切分请求为分类片段,按缓存前缀位置分摊 |
-| 回填 | 会话日志只列一次,以可取消的预算导入未记录的会话,按 `turn:step` 去重 |
-| 每轮 | `billTurns` session projection:host 侧折叠会话日志,推送到客户端,无轮询;`billLive` 另发一条只含在途输出的估算 |
+| 归因 | 捕获时切分请求为分类片段,按缓存前缀位置分摊;识别 DSH 0.3 的 `system`/`tool`/`developer` 角色消息、带类型的用户消息来源、`file` 块与 `apply_patch` |
+| 回填 | 会话日志只列一次,以可取消的预算导入未记录的会话,按 `turn:step` 去重(重试过的步骤按 attempt 区分) |
+| 每轮 | `billTurns` session projection:host 侧折叠会话日志,推送到客户端,无轮询;在途输出的估算以只读 `live` 字段搭现有 API 轮询返回 |
 | 账户级 | 今日 / 本月 / 累计不属于任何会话,改用长轮询:每个窗口一条请求,带上已有的 `rev`,host 在花费变动、跨日或 25 秒后才应答 |
 | 存储 | 内存环形缓冲 + 追加式 JSONL,淘汰前折叠为汇总;偏好为单独的小 JSON 文档;原子替换与文件锁复用 `dsh-atomic-write` |
-| 传输 | `POST /dsh-bill/api`(harness 目前无法为插件挂载 `ctx.connection.rpc` 通道) |
+| 传输 | `POST /dsh-bill/api`,需认证的同源路由(harness 目前无法为插件挂载 `ctx.connection.rpc` 通道) |
 | UI | `conversation.view` / `main` + `sidebar.panellist` / `conversation.chat.turnTail` / `conversation.composer.dock` / `sidebar.footer.action` / `sidebar.session.row.hover` / `settings.section`,全部构建在 host 的 `--dsw-*` 设计令牌之上 |
 
 ## License

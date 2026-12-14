@@ -197,6 +197,54 @@ console.log('inherited prefix')
   assert(records[0].model === 'm-own', 'the inherited request/header did not leak into the record')
 }
 
+// ── DSH 0.3 settlement events embed their stream; attempts are separate ─────
+console.log('target-shaped embedded streams')
+{
+  const sessionList = [
+    { id: 'sess-stream', events: [
+      { type: 'request/header', seq: 0, time: 1000, data: { header: { config: { model: 'm-fallback', provider: 'p-fallback' } } } },
+      {
+        type: 'assistant/message', seq: 1, time: 1000,
+        data: {
+          turn: 0, step: 0,
+          message: { source: { provider: 'p-stream', model: 'm-stream' } },
+          stream: [
+            { type: 'text-chunks', time0: 1000, index: 0, dt: [], texts: ['hi'] },
+            { type: 'chunk', time: 1000, chunk: { type: 'usage', usage: { inputTokens: 7, outputTokens: 8 } } },
+          ],
+        },
+      },
+    ] },
+    { id: 'sess-attempt', events: [
+      { type: 'request/header', seq: 0, time: 1000, data: { header: { config: { model: 'm-fallback', provider: 'p-fallback' } } } },
+      {
+        type: 'assistant/attempt', seq: 1, time: 1000,
+        data: { turn: 0, step: 0, stream: [{ type: 'chunk', time: 1000, chunk: { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } } }] },
+      },
+      { type: 'llm/retry-started', seq: 2, time: 1000, data: { turn: 0, step: 0 } },
+      {
+        type: 'assistant/message', seq: 3, time: 2000,
+        data: {
+          turn: 0, step: 0,
+          usage: { inputTokens: 10, outputTokens: 20 },
+          message: { source: { provider: 'p-final', model: 'm-final' } },
+        },
+      },
+    ] },
+  ]
+  boot({ maxRecords: 10 }, fakeSessionQuery(sessionList))
+  const records = await waitFor(() => {
+    const r = readRecords()
+    return r.some((x) => x.sessionId === 'sess-stream') && r.filter((x) => x.sessionId === 'sess-attempt').length === 2 ? r : null
+  })
+  const streamed = records.find((r) => r.sessionId === 'sess-stream')
+  assert(streamed.inputTokens === 7 && streamed.outputTokens === 8 && streamed.model === 'm-stream',
+    'usage embedded in assistant/message imports when data.usage is absent')
+  const attempts = records.filter((r) => r.sessionId === 'sess-attempt')
+  assert(attempts.reduce((sum, r) => sum + r.inputTokens, 0) === 13 && attempts.reduce((sum, r) => sum + r.outputTokens, 0) === 24,
+    'a failed attempt and the retried message both import')
+}
+
 // ── per-session rejection: corrupt sessions are skipped, not fatal ───────────
 console.log('per-session rejection')
 {

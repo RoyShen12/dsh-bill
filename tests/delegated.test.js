@@ -105,6 +105,11 @@ const sessions = [
   { id: 'session-p', header: { id: 'session-p' }, events: usage(1000, 'm-main') },
   { id: 'c1', header: { id: 'c1', parentSession: 'session-p', origin: 'subagent', delegationDepth: 1 }, events: usage(2000, 'm-sub') },
   { id: 'g1', header: { id: 'g1', parentSession: 'c1', origin: 'subagent', delegationDepth: 2 }, events: usage(3000, 'm-nested') },
+  // A side conversation, a rewind child, and a historical ordinary fork all
+  // carry parentSession but are not delegated subagents.
+  { id: 'side', header: { id: 'side', parentSession: 'session-p', origin: 'side' }, events: usage(4500, 'm-side') },
+  { id: 'rewind', header: { id: 'rewind', parentSession: 'session-p', origin: 'rewind' }, events: usage(5000, 'm-rewind') },
+  { id: 'fork', header: { id: 'fork', parentSession: 'session-p' }, events: usage(5500, 'm-fork') },
   { id: 'other', header: { id: 'other' }, events: usage(4000, 'm-other') },
 ]
 
@@ -124,6 +129,8 @@ console.log('delegated sessions')
   assert(own.subagents.sessions === 2, `both delegated sessions are found (got ${own.subagents.sessions})`)
   assert(own.subagents.calls === 2, `the delegated calls are counted at any depth (got ${own.subagents.calls})`)
   assert(own.subagents.byModel.some((row) => row.model === 'm-nested'), 'the nested subagent\'s model is in the breakdown')
+  assert(!own.subagents.byModel.some((row) => row.model === 'm-side' || row.model === 'm-rewind' || row.model === 'm-fork'),
+    'side, rewind and fork children with parentSession are not counted as delegated')
 
   const middle = await ask(api.handler, { action: 'session-cost', sessionId: 'c1' })
   assert(middle.subagents.sessions === 1, 'a subagent\'s own delegates are found too')
@@ -178,7 +185,7 @@ console.log('shared recovery and resumed sessions')
       listings++
       await sleep(15)
       if (failListing) throw new Error('listing failure')
-      return [{ header: { id: 'root' }, live: false }, ...ids.map((id) => ({ header: { id, parentSession: 'root' }, live: live.has(id) }))]
+      return [{ header: { id: 'root' }, live: false }, ...ids.map((id) => ({ header: { id, parentSession: 'root', origin: 'subagent' }, live: live.has(id) }))]
     },
     async observeSession(id, { signal }) {
       reads.set(id, (reads.get(id) ?? 0) + 1)
@@ -260,7 +267,7 @@ console.log('cross-report limit and abandoned reads')
   let failOnce = true
   const query = {
     async listSessions() {
-      return ids.map((id, i) => ({ header: { id, parentSession: i < 16 ? 'left' : 'right' } }))
+      return ids.map((id, i) => ({ header: { id, parentSession: i < 16 ? 'left' : 'right', origin: 'subagent' } }))
     },
     async observeSession(id, { signal }) {
       reads.set(id, (reads.get(id) ?? 0) + 1)

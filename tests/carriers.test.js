@@ -32,7 +32,7 @@ function assert(cond, msg) {
  * passed in to share that table between two boots, which is what a hot reload
  * does.
  */
-function boot(registry = new Map(), config = {}) {
+function boot(registry = new Map(), config = {}, extraServices = {}) {
   const effects = []
   const instance = { warnings: [], routes: [], registry, injected: [], handled: [] }
   const services = {
@@ -46,6 +46,7 @@ function boot(registry = new Map(), config = {}) {
       },
     },
     connection: { rpc: { handle: (...args) => { instance.handled.push(args); return () => {} } } },
+    ...extraServices,
   }
   const ctx = {
     ...services,
@@ -130,6 +131,124 @@ console.log('agentTool: false leaves bill_stats unregistered')
   assert(!without.injected.includes('tools'), 'with agentTool: false it never asks for the tool registry')
   assert(without.routes.some((r) => r.path === '/dsh-bill/api'), 'the HTTP carrier is still mounted')
   assert(without.warnings.length === 0, 'nothing is warned about')
+}
+
+console.log('projection registrations are effect-owned')
+{
+  let registrations = 0
+  let disposals = 0
+  const keys = []
+  const host = boot(new Map(), {}, {
+    sessionProjections: {
+      register: (definition) => {
+        registrations++
+        keys.push(definition.key)
+        return () => { disposals++ }
+      },
+    },
+  })
+  assert(registrations === 1 && keys[0] === 'billTurns', 'the plugin registers its billTurns projection')
+  host.disposeAll()
+  assert(disposals === 1, `disposing the generation releases the projection registration (got ${disposals})`)
+}
+
+console.log('account balance uses target ctx.deepseekAuth when present')
+{
+  const seen = { authorize: null, fetch: [], rejected: 0 }
+  const savedFetch = globalThis.fetch
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input)
+    seen.fetch.push({ url, headers: init.headers ?? {}, redirect: init.redirect })
+    if (url.endsWith('/user/balance')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ balance_infos: [{ currency: 'CNY', total_balance: '12.5', granted_balance: '2.5', topped_up_balance: '10' }] }),
+      }
+    }
+    const body = url.includes('models.dev') ? {} : url.includes('openrouter') ? { data: [] } : { rates: { USD: 1, CNY: 1 } }
+    return { ok: true, status: 200, json: async () => body }
+  }
+  try {
+    const host = boot(new Map(), {}, {
+      credentials: { resolve: async () => undefined },
+      deepseekAuth: {
+        async authorize(request, signal) {
+          seen.authorize = { request, signalAborted: signal?.aborted === true }
+          return {
+            kind: 'api-key',
+            endpoint: 'https://api.deepseek.com/user/balance',
+            headers: { Authorization: 'Bearer sk-test' },
+            async reject() { seen.rejected++ },
+          }
+        },
+      },
+    })
+    const api = host.routes.find((r) => r.path === '/dsh-bill/api')
+    const answer = await ask(api.handler, { action: 'balance' })
+    assert(seen.authorize?.request?.consumer === 'dsh-bill', 'the balance request names the plugin as consumer')
+    assert(seen.authorize?.request?.destination?.path === '/user/balance', 'the balance endpoint is requested through ctx.deepseekAuth')
+    assert(seen.authorize?.request?.accepts?.includes('api-key') && !seen.authorize?.request?.accepts?.includes('account'),
+      'the API balance endpoint asks only for the API key credential')
+    const call = seen.fetch.find((entry) => entry.url.endsWith('/user/balance'))
+    assert(call?.headers?.Authorization === 'Bearer sk-test', 'the authorization headers are sent unchanged')
+    assert(call?.redirect === 'error', 'a redirect is refused for an authenticated request')
+    assert(answer.balance?.ok === true && answer.balance.total === 12.5 && answer.balance.granted === 2.5,
+      'the balance payload is parsed')
+
+    // A 401 invalidates that exact credential through the authorization.
+    const host401 = boot(new Map(), {}, {
+      deepseekAuth: {
+        async authorize() {
+          return {
+            kind: 'api-key',
+            endpoint: 'https://api.deepseek.com/user/balance',
+            headers: { Authorization: 'Bearer sk-bad' },
+            async reject() { seen.rejected++ },
+          }
+        },
+      },
+    })
+    const api401 = host401.routes.find((r) => r.path === '/dsh-bill/api')
+    const first = globalThis.fetch
+    globalThis.fetch = async (input) => String(input).endsWith('/user/balance')
+      ? { ok: false, status: 401, json: async () => ({}) }
+      : first(input)
+    const rejected = await ask(api401.handler, { action: 'balance' })
+    globalThis.fetch = first
+    assert(seen.rejected === 1, 'a 401 asks ctx.deepseekAuth to reject the credential')
+    assert(rejected.balance?.ok === false && rejected.balance?.status === 401, 'the rejected balance query reports its status')
+  } finally {
+    globalThis.fetch = savedFetch
+  }
+}
+
+console.log('legacy balance fallback without ctx.deepseekAuth')
+{
+  const savedFetch = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input)
+    if (url.endsWith('/user/balance')) {
+      seen.push({ url, authorization: init.headers?.Authorization })
+      return { ok: true, status: 200, json: async () => ({ balance_infos: [{ currency: 'USD', total_balance: '3', granted_balance: '1', topped_up_balance: '2' }] }) }
+    }
+    const body = url.includes('models.dev') ? {} : url.includes('openrouter') ? { data: [] } : { rates: { USD: 1 } }
+    return { ok: true, status: 200, json: async () => body }
+  }
+  try {
+    const host = boot(new Map(), {}, {
+      settings: { get: (ns) => ns === 'llm-deepseek' ? { apiKeyEnv: 'CUSTOM_DEEPSEEK_KEY', baseURL: 'https://custom.example/v1/' } : undefined },
+      credentials: { resolve: async (ref) => ref === 'CUSTOM_DEEPSEEK_KEY' ? { value: 'sk-legacy' } : undefined },
+    })
+    const api = host.routes.find((r) => r.path === '/dsh-bill/api')
+    const answer = await ask(api.handler, { action: 'balance' })
+    assert(seen[0]?.url === 'https://custom.example/v1/user/balance', 'the old settings namespace still supplies a custom endpoint')
+    assert(seen[0]?.authorization === 'Bearer sk-legacy', 'the old credential reference still supplies the key')
+    assert(answer.balance?.ok === true && answer.balance.currency === 'USD', 'the legacy payload parses')
+  } finally {
+    globalThis.fetch = savedFetch
+  }
 }
 
 console.log(failed === 0 ? '\nALL PASSED' : `\n${failed} FAILED`)

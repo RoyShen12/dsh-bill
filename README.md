@@ -30,6 +30,10 @@ dsh plugin --profile desktop add "file:$((Resolve-Path -LiteralPath $archive).Pa
 
 **Web CLI:** Run `dsh plugin --profile web add dsh-bill`, then restart `dsh web`.
 
+## Compatibility
+
+Requires DSH `^0.3.0-rc.2` (`engines.dsh`). Compatibility was checked against that release's `billTurns` session projection (`stateSchema` + `wire`, excluded from Session list summaries), `agent/assistant-stream` live estimates, `llm/stream` capture, `sessionQuery`, `ctx.deepseekAuth` balance auth, and the authenticated `/dsh-bill/api` route. This fork was last recorded as verified on DSH `0.2.2-rc.1` (the 0.2.2 line was the upgrade baseline); the 2026-12-14 migration moves the compatibility floor to `0.3.0-rc.2`.
+
 ## Features
 
 - **Cost attribution** — the bill split by kind of content: tool output, model output, system prompt, terminal commands (grouped by `git` / `pnpm` / `rg`), tool input, attachments, system reminders, user input. The sunburst drills in.
@@ -127,14 +131,14 @@ The budget, its currency, the display currency shared by every figure, and which
 
 | Layer | How |
 | --- | --- |
-| Capture | hooks the `llm/stream` waterfall, wraps the stream to observe `usage` chunks, passes everything through untouched |
+| Capture | hooks the `llm/stream` waterfall, wraps the stream to observe `usage` chunks, passes everything through untouched; live estimates follow the host's `agent/assistant-stream` frames |
 | Pricing | `llm-pricing` resolves catalogue / peak rate / override at the call's own instant |
-| Attribution | the request is split into classified segments at capture time and apportioned by position in the cache prefix |
-| Backfill | lists the session log once, imports sessions it never recorded with a cancellable budget, deduplicating on `turn:step` |
-| Per turn | the `billTurns` session projection folds the session log host-side and pushes to the client — no polling; `billLive` pushes the open step's estimated output as its own small value |
+| Attribution | the request is split into classified segments at capture time and apportioned by position in the cache prefix; DSH 0.3 role `system`/`tool`/`developer` messages, typed user sources, `file` blocks and `apply_patch` are classified |
+| Backfill | lists the session log once, imports sessions it never recorded with a cancellable budget, deduplicating on `turn:step` (and per settled attempt when a step was retried) |
+| Per turn | the `billTurns` session projection folds the session log host-side and pushes to the client — no polling; the open step's estimated output is served display-only as `live` on the existing API poll |
 | Account-wide | today / month / all time belong to no session, so they are long-polled: one request per window carries the `rev` it holds, and the host answers when spend moves, the day turns, or after 25 s |
 | Storage | in-memory ring buffer plus append-only JSONL, folded into a rollup before eviction; preferences in their own small JSON document; atomic replace and file locking borrowed from `dsh-atomic-write` |
-| Transport | `POST /dsh-bill/api` (the harness cannot mount a plugin `ctx.connection.rpc` channel yet) |
+| Transport | `POST /dsh-bill/api`, an authenticated same-origin route (the harness cannot mount a plugin `ctx.connection.rpc` channel yet) |
 | UI | `conversation.view` / `main` + `sidebar.panellist` / `conversation.chat.turnTail` / `conversation.composer.dock` / `sidebar.footer.action` / `sidebar.session.row.hover` / `settings.section`, built on the host's `--dsw-*` design tokens |
 
 ## License
