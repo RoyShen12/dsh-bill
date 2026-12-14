@@ -753,7 +753,7 @@ delete globalThis.fetch
 
 // Read the source once: several checks below are lints over what ships rather
 // than over an API widened for tests.
-const source = readFileSync(clientPath, 'utf8')
+const source = readFileSync(clientPath, 'utf8').replace(/\r\n/g, '\n')
 
 console.log('stylesheet')
 // The sheet is how this plugin gets the interactive states the shipped
