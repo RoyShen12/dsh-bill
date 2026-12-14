@@ -449,7 +449,7 @@ console.log('session switching and snapshot restoration')
   await settle('session-turns', 'partial-dock', { ...partialProjection, fx: { USD: 1, CNY: 1 } })
   const closedPartial = partialDock.render(partialProps)
   const partialButton = findNode(closedPartial, (node) => node.type === 'button')
-  assert(/\d/.test(text(partialButton)) && !text(partialButton).includes('?'), 'pending headline keeps its known amount without a question mark')
+  assert(text(partialButton) === '—', 'before the split arrives a USD-equivalent projection cannot masquerade as dollar-only spend')
   assert(partialButton.props['aria-label'].includes('cost.pending'), 'pending headline announces its status')
   partialButton.props.onClick()
   const loadingPartial = partialDock.render(partialProps)
@@ -504,6 +504,27 @@ console.log('session switching and snapshot restoration')
   assert(!text(switchedCoherent).includes('60.00'), 'switching sessions cannot reuse the previous detailed headline')
   coherentDock.close()
 
+  // The same model, even with a CNY rate card, may be billed by a USD reseller.
+  const mixedDock = hookHarness(components['conversation.composer.dock'])
+  const mixedProps = { sessionId: 'mixed', t: (key) => key }
+  const flash = { model: 'deepseek-flash', base: { currency: 'CNY' }, calls: 1, priced: true }
+  mixedDock.render(mixedProps)
+  await settle('session-cost', 'mixed', {
+    totalUsd: 3, calls: 2, priced: true, fx: { USD: 1, CNY: 7 },
+    byModel: [{ ...flash, provider: 'deepseek', usd: 1, offPeakUsd: 1 }, { ...flash, provider: 'openrouter', usd: 2 }],
+    subagents: { sessions: 1, totalUsd: 1, calls: 1, priced: true, byModel: [
+      { ...flash, provider: 'magpie', model: 'deepseek/deepseek-flash', displayName: flash.model, usd: 1 },
+    ] },
+    live: { turn: 1, step: 0, provider: 'magpie-responses', model: 'vercel/deepseek/deepseek-flash', usd: 1 },
+  })
+  const mixedPill = findNode(mixedDock.render(mixedProps), (node) => node.type === 'button')
+  assert(text(mixedPill) === '3.00$ + 14.00¥', 'USD first, with only the domestic portion converted, including delegates and live spend')
+  mixedPill.props.onClick()
+  const mixedPanel = text(mixedDock.render(mixedProps))
+  assert(mixedPanel.includes('dock.avg0.6667$ + 4.67¥'), 'each settled share is divided by the same total call count, excluding live estimates')
+  assert(mixedPanel.includes('deepseek-flash2.00$ + 14.00¥') && mixedPanel.includes('dock.offPeak7.00¥'), 'same-name models retain each currency and the correct peak split')
+  mixedDock.close()
+
   // The live estimate arrives on the host poll (DSH 0.3 has no durable chunk
   // events to push it through a session projection). The detail response owns the
   // current fold, so its `live` is added unless the projection's settled
@@ -514,10 +535,11 @@ console.log('session switching and snapshot restoration')
   liveDock.render(liveProps)
   await settle('session-cost', 'live-dock', {
     totalUsd: 1, calls: 1, priced: true, fx: { USD: 1, CNY: 1 },
-    live: { turn: 1, step: 0, outputTokens: 16, usd: 2 },
+    byModel: [{ provider: 'deepseek', model: 'deepseek-flash', calls: 1, usd: 1 }],
+    live: { turn: 1, step: 0, outputTokens: 16, usd: 2, provider: 'volcengine' },
   })
   const liveHeadline = findNode(liveDock.render(liveProps), (node) => node.type === 'button')
-  assert(text(liveHeadline).includes('3.00'), 'the dock adds the host-pushed live estimate to the settled total')
+  assert(text(liveHeadline) === '3.00¥', 'domestic live and settled costs share a single CNY figure')
   const liveDockSame = hookHarness(components['conversation.composer.dock'])
   const sameProjection = { totalUsd: 1, calls: 1, turns: [], pending: false, settled: { turn: 1, step: 1 } }
   const sameProps = { sessionId: 'live-dock-same', t: (key) => key, useProjection: (key, select) => key === 'billTurns' ? select(sameProjection) : null }
@@ -544,7 +566,7 @@ console.log('session switching and snapshot restoration')
     settled: { turn: 0, step: 0 }, live: { turn: 1, step: 0, outputTokens: 16, usd: 2 },
   })
   const feedHeadline = findNode(feedDock.render(feedProps), (node) => node.type === 'button')
-  assert(text(feedHeadline).includes('3.00'), 'the session-turns feed shows the live estimate before the detail arrives')
+  assert(text(feedHeadline) === '—', 'live updates cannot assign a currency to an unsplit earlier bill')
   assert(held.filter((entry) => entry.payload.action === 'session-cost' && entry.payload.sessionId === 'live-feed').length >= 2,
     'an open live estimate keeps the detail poll refreshing')
   feedDock.close()
@@ -591,6 +613,7 @@ console.log('session switching and snapshot restoration')
     },
   })
   const groupPill = findNode(groupDock.render(groupProps), (node) => node.type === 'button')
+  assert(text(groupPill) === '1.00$ + 9.00¥', 'actual targets replace the merged group row, without counting delegates twice')
   groupPill.props.onClick()
   let groupRendered = groupDock.render(groupProps)
   const expandBtn = findNode(groupRendered, (node) => node.type === 'button' && text(node) === 'groups.expand')
@@ -919,8 +942,6 @@ if (mergeSrc) {
 }
 // The panel's other figures cover the same bill as the headline.
 assert(/fmtInt\(totalCalls\)/.test(source), 'the call count includes the delegated calls')
-assert(/mergeModels\(d\.byModel, sub && sub\.byModel\)/.test(source), 'the panel lists the merged model table')
-assert(/var settledTotal = settledUsd \+ delegatedUsd/.test(source), 'the per-call average uses the settled bill including delegates')
 
 console.log('dictionaries')
 // The dictionaries are module-private, so their keys are read off the source.

@@ -119,6 +119,7 @@ try {
 
   const during = await ask({ action: 'session-cost', sessionId: 'live-session' })
   assert(during.live && during.live.turn === turnIndex && during.live.step === 1, 'session-cost carries the open attempt watermark')
+  assert(during.live.provider === options.provider && during.live.model === MODEL, 'live estimates carry the billing route before settlement')
   assert(during.live.outputTokens === 16, `the estimate uses the 64-char quantum (got ${during.live?.outputTokens})`)
   assert(Math.abs(during.live.usd - 0.000032) < 1e-9, `the estimate prices like the settled output row (got ${during.live?.usd})`)
   assert(during.totalUsd === 0, 'the estimate never enters the total')
@@ -173,6 +174,15 @@ try {
   await secondConsuming
   const afterSecond = await ask({ action: 'session-cost', sessionId: 'live-session' })
   assert(afterSecond.live === null, 'a call that reports no usage still clears the estimate')
+
+  // Same name and rates, different billing providers: only the report may
+  // discard the individual routes in favour of one representative model.
+  const domestic = listeners.get('llm/stream')[0]({ ...options, provider: 'deepseek' }, () => source())
+  for await (const _chunk of domestic) { /* drain */ }
+  const split = await ask({ action: 'session-cost', sessionId: 'live-session' })
+  const report = await ask({ action: 'dashboard', sessionId: 'live-session', rangeDays: 0 })
+  assert(split.byModel.length === 2 && split.byModel.some((r) => r.provider === 'deepseek'), 'the dock retains both providers for identical models')
+  assert(report.byModel.length === 1 && report.totalUsd === split.totalUsd, 'report still merges identical rates without changing the bill')
 
   // A routed group has no known output price until the gateway ledger settles.
   let releaseGroup
